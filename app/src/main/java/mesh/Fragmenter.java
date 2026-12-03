@@ -56,7 +56,7 @@ public final class Fragmenter {
         Partial p = partial.get(key);
         if (p == null) {
             if (partial.size() >= MAX_PARTIAL) {
-                Iterator> oldest = partial.entrySet().iterator();
+                var oldest = partial.entrySet().iterator();
                 if (oldest.hasNext()) {
                     oldest.next();
                     oldest.remove();
@@ -90,9 +90,10 @@ public final class Fragmenter {
     /** Half-received messages (a frame got lost) must not pile up or get mixed with later ones. */
     private void purgeStale(long now) {
         if (partial.isEmpty()) return;
-        Iterator<Partial> it = partial.values().iterator();
+        var it = partial.values().iterator();
         while (it.hasNext()) {
             if (now - it.next().created > STALE_MS) it.remove();
         }
     }
 }
+```[cite: 5]
