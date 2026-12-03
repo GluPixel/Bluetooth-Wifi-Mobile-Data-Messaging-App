@@ -10,15 +10,25 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import mesh.Crypto
 import mesh.Identity
 import mesh.Messenger
+import java.util.Collections
 
 /**
  * Lives as long as the app process. MeshService keeps it running with the screen off;
- * the Activity only reads from it and calls the send/profile functions.
+ * the Activity only reads from it and calls the send/profile/contact functions.
  */
 object MeshRuntime {
-    class Convo(val key: String, val title: String, val peer: Messenger.Peer?, val preview: String, val ts: Long, val unread: Int)
+    class Convo(
+        val key: String,
+        val title: String,
+        val peer: Messenger.Peer?,
+        val preview: String,
+        val ts: Long,
+        val unread: Int,
+        val saved: Boolean = false,
+    )
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var appCtx: Context
@@ -29,6 +39,7 @@ object MeshRuntime {
     private var ble: BleMesh? = null
     private var messenger: Messenger? = null
     private var cached: List<Messenger.Peer> = emptyList()
+    private val savedFps: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
 
     @Volatile var ui: (() -> Unit)? = null
     @Volatile var openConv: String? = null
@@ -61,6 +72,8 @@ object MeshRuntime {
         }
         avatar = prefs.getString("avatar", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
         cached = store.loadPeers()
+        savedFps.clear()
+        savedFps.addAll(store.savedFingerprints())
         inited = true
     }
 
@@ -68,6 +81,7 @@ object MeshRuntime {
     private fun addDiag(s: String) {
         synchronized(diagLines) { diagLines.addLast(Ui.clock() + " " + s); while (diagLines.size > 40) diagLines.removeFirst() }
     }
+
     /** Plain-text connection log, shown on the Profile screen to help find problems. */
     fun diag(): String {
         val head = ble?.diag() ?: "mesh is off"
@@ -76,10 +90,75 @@ object MeshRuntime {
     }
 
     fun fingerprint(): String = identity?.fingerprint() ?: ""
+    fun publicKeyHex(): String = identity?.pub?.let { hex(it) } ?: ""
     fun peers(): List<Messenger.Peer> = messenger?.peers() ?: cached
     fun peer(fp: String): Messenger.Peer? = peers().firstOrNull { it.fingerprint == fp }
     fun messages(conv: String): List<Msg> = store.messages(conv)
     fun markRead(conv: String) = store.markRead(conv)
+    fun isSaved(fp: String): Boolean = savedFps.contains(fp)
+
+    @Synchronized
+    fun setSaved(fp: String, saved: Boolean) {
+        if (!inited) return
+        val existing = peer(fp)
+        if (saved) {
+            savedFps.add(fp)
+            if (existing != null) store.savePeer(existing, true)
+            else store.setSaved(fp, true)
+        } else {
+            savedFps.remove(fp)
+            store.setSaved(fp, false)
+        }
+        ui?.invoke()
+    }
+
+    @Synchronized
+    fun addContactByPublicKey(rawKeyInput: String, customNameInput: String): Pair<Boolean, String> {
+        if (!inited) return false to "App not initialized"
+        val cleanHex = rawKeyInput.trim().replace("\\s+".toRegex(), "").removePrefix("0x").removePrefix("0X")
+        if (cleanHex.length != Crypto.PUB_LEN * 2) {
+            return false to "Public key must be ${Crypto.PUB_LEN} bytes (${Crypto.PUB_LEN * 2} hex characters)"
+        }
+        val pubBytes = try {
+            unhex(cleanHex)
+        } catch (_: Exception) {
+            return false to "Invalid hex characters in public key"
+        }
+        try {
+            Crypto.pubFromBytes(pubBytes)
+        } catch (_: Exception) {
+            return false to "Invalid P-256 public key"
+        }
+        val myPub = identity?.pub
+        if (myPub != null && myPub.contentEquals(pubBytes)) {
+            return false to "That is your own public key"
+        }
+
+        val fp = Crypto.fingerprint(pubBytes)
+        val existing = peer(fp)
+        val trimmedName = customNameInput.trim().take(24)
+        val finalName = when {
+            trimmedName.isNotEmpty() -> trimmedName
+            existing != null && existing.name.isNotBlank() && existing.name != "unknown" -> existing.name
+            else -> "contact-" + fp.replace("-", "").take(6)
+        }
+        val contact = Messenger.Peer(
+            pubBytes,
+            finalName,
+            existing?.avatar,
+            existing?.lastSeen ?: 0L,
+        )
+        savedFps.add(fp)
+        store.savePeer(contact, true)
+
+        val currentList = peers().toMutableList()
+        val idx = currentList.indexOfFirst { it.fingerprint == fp }
+        if (idx >= 0) currentList[idx] = contact else currentList.add(contact)
+        cached = currentList
+        messenger?.restorePeers(listOf(contact))
+        ui?.invoke()
+        return true to "Saved $finalName"
+    }
 
     fun conversations(): List<Convo> {
         val out = ArrayList<Convo>()
@@ -88,10 +167,27 @@ object MeshRuntime {
             else (if (pub.mine) "You" else pub.author) + ": " + pub.text
         val rest = peers().map { p ->
             val last = store.lastMessage(p.fingerprint)
-            val preview = if (last == null) "Say hi 👋" else (if (last.mine) "You: " else "") + last.text
-            Convo(p.fingerprint, p.name, p, preview, last?.ts ?: 0L, store.unread(p.fingerprint))
-        }.sortedWith(compareByDescending<Convo> { it.ts }.thenByDescending { it.peer?.lastSeen ?: 0L })
-        out.add(Convo("public", "Public room", null, pubPreview, pub?.ts ?: 0L, store.unread("public")))
+            val isSavedPeer = savedFps.contains(p.fingerprint)
+            val preview = if (last == null) {
+                if (isSavedPeer) "Saved contact · Say hi 👋" else "Say hi 👋"
+            } else {
+                (if (last.mine) "You: " else "") + last.text
+            }
+            Convo(
+                p.fingerprint,
+                p.name,
+                p,
+                preview,
+                last?.ts ?: 0L,
+                store.unread(p.fingerprint),
+                isSavedPeer,
+            )
+        }.sortedWith(
+            compareByDescending<Convo> { it.ts }
+                .thenByDescending { it.saved }
+                .thenByDescending { it.peer?.lastSeen ?: 0L },
+        )
+        out.add(Convo("public", "Public room", null, pubPreview, pub?.ts ?: 0L, store.unread("public"), false))
         out.addAll(rest)
         return out
     }

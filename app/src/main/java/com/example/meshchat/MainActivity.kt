@@ -2,6 +2,7 @@ package com.example.meshchat
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -167,6 +168,52 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun copyText(clipLabel: String, value: String, toastMsg: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(clipLabel, value))
+        Toast.makeText(ctx, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showAddContactDialog() {
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val nameInput = EditText(ctx).apply {
+            hint = "Contact name (optional)"
+            setTextColor(pal.text)
+            setHintTextColor(pal.sub)
+            setSingleLine(true)
+            filters = arrayOf(InputFilter.LengthFilter(24))
+        }
+        val keyInput = EditText(ctx).apply {
+            hint = "Paste contact public key (hex)"
+            setTextColor(pal.text)
+            setHintTextColor(pal.sub)
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            minLines = 3
+            maxLines = 5
+        }
+        box.addView(nameInput, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(10)))
+        box.addView(keyInput, lp(MATCH, WRAP))
+
+        AlertDialog.Builder(ctx)
+            .setTitle("Add contact")
+            .setMessage("Paste another phone's public key from their Profile screen.")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val (ok, msg) = MeshRuntime.addContactByPublicKey(
+                    keyInput.text.toString(),
+                    nameInput.text.toString(),
+                )
+                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                if (ok) screen?.refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     // ---------------- mesh start / permissions ----------------
 
     private fun startMesh() { startForegroundService(Intent(this, MeshService::class.java)) }
@@ -194,10 +241,14 @@ class MainActivity : Activity() {
     inner class HomeScreen : Screen {
         private val titleTv = label("MeshChat", 26f, pal.text, true)
         private val statusTv = label("", 13f, pal.sub)
+        private val addContactBtn = label("+ Add", 14f, pal.accent, true).apply {
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener { showAddContactDialog() }
+        }
         private val me = AvatarView(ctx)
         private val list = ListView(ctx)
         private val empty = label(
-            "Nobody nearby yet.\nOpen MeshChat on another phone within Bluetooth range and they'll appear here.",
+            "Nobody nearby yet.\nOpen MeshChat on another phone within Bluetooth range, or tap + Add to save a contact.",
             14f, pal.sub,
         )
         private var items: List<MeshRuntime.Convo> = emptyList()
@@ -225,6 +276,7 @@ class MainActivity : Activity() {
                     addView(titleTv); addView(statusTv)
                 }
                 addView(col, lp(0, WRAP, 1f))
+                addView(addContactBtn, lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
                 addView(me, lp(dp(44), dp(44)))
             }
             me.setOnClickListener { push { ProfileScreen() } }
@@ -256,6 +308,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(label(c.title, 17f, pal.text, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                if (c.saved) addView(label(" ★", 12f, pal.accent))
                 if (nearby) addView(label(" ●", 10f, pal.ok))
             }
             val preview = label(c.preview, 14f, if (c.unread > 0) pal.text else pal.sub).apply {
@@ -352,9 +405,7 @@ class MainActivity : Activity() {
             list.transcriptMode = ListView.TRANSCRIPT_MODE_ALWAYS_SCROLL
             list.adapter = listAdapter
             list.setOnItemLongClickListener { _, _, pos, _ ->
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("message", msgs[pos].text))
-                Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+                copyText("message", msgs[pos].text, "Copied")
                 true
             }
 
@@ -459,20 +510,25 @@ class MainActivity : Activity() {
         private val av = AvatarView(ctx)
         private val nameTv = label("", 24f, pal.text, true)
         private val seenTv = label("", 14f, pal.sub)
+        private val fpTv = label("", 12f, pal.sub).apply { typeface = Typeface.MONOSPACE }
+        private val saveBtn: TextView = button("", false) { toggleSaved() }
 
         override val root: View = build()
 
         private fun build(): View {
             nameTv.gravity = Gravity.CENTER
             seenTv.gravity = Gravity.CENTER
+            fpTv.gravity = Gravity.CENTER
             val body = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(24), dp(36), dp(24), dp(24))
                 addView(av, lp(dp(120), dp(120)))
                 addView(nameTv, lp(WRAP, WRAP, 0f, 0, dp(16), 0, 0))
-                addView(seenTv, lp(WRAP, WRAP, 0f, 0, dp(4), 0, dp(28)))
-                addView(button("Send a message", true) { pop() }, lp(MATCH, WRAP))
+                addView(seenTv, lp(WRAP, WRAP, 0f, 0, dp(4), 0, dp(8)))
+                addView(fpTv, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(24)))
+                addView(button("Send a message", true) { pop() }, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(12)))
+                addView(saveBtn, lp(MATCH, WRAP))
             }
             return LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -482,11 +538,24 @@ class MainActivity : Activity() {
             }
         }
 
+        private fun toggleSaved() {
+            val nowSaved = !MeshRuntime.isSaved(fp)
+            MeshRuntime.setSaved(fp, nowSaved)
+            Toast.makeText(
+                ctx,
+                if (nowSaved) "Saved to contacts" else "Removed from saved contacts",
+                Toast.LENGTH_SHORT,
+            ).show()
+            refresh()
+        }
+
         override fun refresh() {
             val p = MeshRuntime.peer(fp)
             av.set(p?.name ?: "?", fp, p?.avatar)
             nameTv.text = p?.name ?: "Unknown"
             seenTv.text = presenceText(p)
+            fpTv.text = "ID: ${p?.fingerprint ?: fp}"
+            saveBtn.text = if (MeshRuntime.isSaved(fp)) "Saved contact (tap to unsave)" else "Save contact"
         }
     }
 
@@ -495,6 +564,13 @@ class MainActivity : Activity() {
     inner class ProfileScreen : Screen {
         private val av = AvatarView(ctx)
         private val nameEt = EditText(ctx)
+        private val keyTv = label("", 11f, pal.sub).apply { typeface = Typeface.MONOSPACE }
+        private val copyKeyBtn: TextView = button("Copy my public key", false) {
+            copyText("public_key", MeshRuntime.publicKeyHex(), "Public key copied")
+        }
+        private val addContactBtn: TextView = button("Add contact by key", false) {
+            showAddContactDialog()
+        }
         private val meshStatus = label("", 14f, pal.sub)
         private val toggle: TextView = button("", false) { toggleMesh() }
         private val updStatus = label("", 14f, pal.text)
@@ -532,6 +608,12 @@ class MainActivity : Activity() {
             nameCard.addView(nameEt, lp(MATCH, WRAP, 0f, 0, dp(8), 0, dp(12)))
             nameCard.addView(button("Save", true) { saveName() }, lp(MATCH, WRAP))
 
+            val contactsCard = card()
+            contactsCard.addView(label("Contacts & identity", 13f, pal.sub, true))
+            contactsCard.addView(keyTv, lp(WRAP, WRAP, 0f, 0, dp(6), 0, dp(12)))
+            contactsCard.addView(copyKeyBtn, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(10)))
+            contactsCard.addView(addContactBtn, lp(MATCH, WRAP))
+
             val meshCard = card()
             meshCard.addView(label("Mesh", 13f, pal.sub, true))
             meshCard.addView(meshStatus, lp(WRAP, WRAP, 0f, 0, dp(6), 0, dp(12)))
@@ -566,6 +648,7 @@ class MainActivity : Activity() {
                 setPadding(dp(16), dp(24), dp(16), dp(32))
                 addView(photoBlock, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(24)))
                 addView(nameCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
+                addView(contactsCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
                 addView(meshCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
                 addView(bgCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
                 addView(updCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
@@ -606,6 +689,7 @@ class MainActivity : Activity() {
 
         override fun refresh() {
             av.set(MeshRuntime.name, MeshRuntime.fingerprint(), MeshRuntime.avatar)
+            keyTv.text = "Fingerprint: ${MeshRuntime.fingerprint()}\nKey: ${MeshRuntime.publicKeyHex()}"
             meshStatus.text = when {
                 !MeshRuntime.running -> "Off. You can't send or receive."
                 MeshRuntime.links == 0 -> "On. Searching for nearby phones…"

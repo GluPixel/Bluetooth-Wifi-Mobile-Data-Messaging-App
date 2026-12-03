@@ -13,16 +13,24 @@ class Msg(
 )
 
 /** Saves chat history and contacts so they survive closing the app. */
-class Store(ctx: Context) : SQLiteOpenHelper(ctx, "mesh.db", null, 1) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx, "mesh.db", null, 2) {
     private val cols = "_id, conv, mine, ts, text, priv, mid, delivered, author, afp"
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE msgs(_id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, mine INTEGER, ts INTEGER, text TEXT, priv INTEGER, mid TEXT, delivered INTEGER DEFAULT 0, author TEXT, afp TEXT, read INTEGER DEFAULT 1)")
         db.execSQL("CREATE INDEX msgs_conv ON msgs(conv)")
-        db.execSQL("CREATE TABLE peers(fp TEXT PRIMARY KEY, pub BLOB, name TEXT, avatar BLOB, seen INTEGER)")
+        db.execSQL("CREATE TABLE peers(fp TEXT PRIMARY KEY, pub BLOB, name TEXT, avatar BLOB, seen INTEGER, saved INTEGER DEFAULT 0)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            try {
+                db.execSQL("ALTER TABLE peers ADD COLUMN saved INTEGER DEFAULT 0")
+            } catch (_: Exception) {
+                // Column already exists
+            }
+        }
+    }
 
     private fun read(c: Cursor) = Msg(
         c.getLong(0), c.getString(1), c.getInt(2) == 1, c.getLong(3), c.getString(4),
@@ -64,10 +72,36 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx, "mesh.db", null, 1) {
         writableDatabase.execSQL("UPDATE msgs SET read=1 WHERE conv=? AND read=0", arrayOf<Any>(conv))
     }
 
-    fun savePeer(p: Messenger.Peer) {
+    fun isSaved(fp: String): Boolean {
+        readableDatabase.rawQuery("SELECT saved FROM peers WHERE fp=? LIMIT 1", arrayOf(fp)).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) == 1 else false
+        }
+    }
+
+    fun setSaved(fp: String, saved: Boolean) {
+        writableDatabase.execSQL(
+            "UPDATE peers SET saved=? WHERE fp=?",
+            arrayOf<Any>(if (saved) 1 else 0, fp),
+        )
+    }
+
+    fun savedFingerprints(): Set<String> {
+        val out = LinkedHashSet<String>()
+        readableDatabase.rawQuery("SELECT fp FROM peers WHERE saved=1", null).use { c ->
+            while (c.moveToNext()) {
+                val fp = c.getString(0)
+                if (!fp.isNullOrEmpty()) out.add(fp)
+            }
+        }
+        return out
+    }
+
+    fun savePeer(p: Messenger.Peer, savedOverride: Boolean? = null) {
+        val existingSaved = savedOverride ?: isSaved(p.fingerprint)
         val v = ContentValues()
         v.put("fp", p.fingerprint); v.put("pub", p.pub); v.put("name", p.name)
         v.put("avatar", p.avatar); v.put("seen", p.lastSeen)
+        v.put("saved", if (existingSaved) 1 else 0)
         writableDatabase.insertWithOnConflict("peers", null, v, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
