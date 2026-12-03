@@ -37,7 +37,10 @@ class MainActivity : Activity() {
     private val stack = ArrayList<() -> Screen>()
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
-        override fun run() { screen?.refresh(); handler.postDelayed(this, 20_000) }
+        override fun run() {
+            try { screen?.refresh() } catch (_: Exception) {}
+            handler.postDelayed(this, 20_000)
+        }
     }
     private val ctx: Context get() = this
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
@@ -45,13 +48,36 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pal = Ui.pal(this)
+        pal = try { Ui.pal(this) } catch (_: Exception) {
+            Pal(
+                bg = 0xFF0E131A.toInt(), bar = 0xFF141B24.toInt(), surface = 0xFF1A2330.toInt(),
+                surfaceHigh = 0xFF222D3D.toInt(), field = 0xFF243040.toInt(), text = 0xFFF2F6FA.toInt(),
+                sub = 0xFF93A3B8.toInt(), accent = 0xFF38BDF8.toInt(), accentSoft = 0xFF17364A.toInt(),
+                mine = 0xFF0284C7.toInt(), mineText = 0xFFFFFFFF.toInt(), them = 0xFF1E293B.toInt(),
+                themText = 0xFFF1F5F9.toInt(), ok = 0xFF34D399.toInt(), warn = 0xFFFBBF24.toInt(),
+                border = 0xFF2B384A.toInt(), dark = true,
+            )
+        }
         window.statusBarColor = pal.bar
         window.navigationBarColor = pal.bg
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = if (pal.dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        MeshRuntime.init(this)
-        Updater.check(this) { runOnUiThread { screen?.refresh() } }
+
+        try {
+            MeshRuntime.init(this)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Resetting local profile data…", Toast.LENGTH_SHORT).show()
+            try {
+                getSharedPreferences("mesh", Context.MODE_PRIVATE).edit().clear().apply()
+                deleteDatabase("mesh.db")
+                MeshRuntime.init(this)
+            } catch (_: Exception) {}
+        }
+
+        try {
+            Updater.check(this) { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
+        } catch (_: Exception) {}
+
         push { HomeScreen() }
         handleIntent(intent)
         if (hasBluetoothPermissions()) startMesh() else requestPermissions(needed(), 1)
@@ -73,8 +99,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        MeshRuntime.ui = { runOnUiThread { screen?.refresh() } }
-        screen?.refresh()
+        MeshRuntime.ui = { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
+        try { screen?.refresh() } catch (_: Exception) {}
         handler.postDelayed(ticker, 20_000)
     }
 
@@ -98,7 +124,7 @@ class MainActivity : Activity() {
             val bytes = Ui.avatarFromUri(this, uri)
             if (bytes != null) MeshRuntime.setProfile(MeshRuntime.name, bytes)
             else Toast.makeText(this, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
-            screen?.refresh()
+            try { screen?.refresh() } catch (_: Exception) {}
         }
     }
 
@@ -113,7 +139,11 @@ class MainActivity : Activity() {
         if (stack.size > 1) { stack.removeAt(stack.size - 1); show(stack[stack.size - 1]()) }
     }
 
-    private fun show(s: Screen) { screen = s; setContentView(s.root); s.refresh() }
+    private fun show(s: Screen) {
+        screen = s
+        setContentView(s.root)
+        try { s.refresh() } catch (_: Exception) {}
+    }
 
     private fun dp(v: Int) = Ui.dp(this, v)
 
@@ -207,7 +237,21 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun startMesh() { startForegroundService(Intent(this, MeshService::class.java)) }
+    private fun startMesh() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(Intent(this, MeshService::class.java))
+            } else {
+                startService(Intent(this, MeshService::class.java))
+            }
+        } catch (_: Exception) {
+            try {
+                MeshRuntime.start(this)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Couldn't start mesh service right now", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     private fun needed(): Array<String> {
         val p = ArrayList<String>()
@@ -230,7 +274,7 @@ class MainActivity : Activity() {
     // ================= HOME: search, filter chips & conversations =================
 
     inner class HomeScreen : Screen {
-        private var filterMode = 0 // 0 = All, 1 = Saved, 2 = Nearby
+        private var filterMode = 0
         private var searchQuery = ""
         private val titleTv = label("MeshChat", 25f, pal.text, true)
         private val statusTv = label("", 12f, pal.sub)
@@ -258,7 +302,7 @@ class MainActivity : Activity() {
         )
         private var items: List<MeshRuntime.Convo> = emptyList()
         private val banner: TextView = button("", true) {
-            Updater.install(ctx) { runOnUiThread { screen?.refresh() } }
+            Updater.install(ctx) { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
         }
 
         private val listAdapter = object : BaseAdapter() {
@@ -319,8 +363,10 @@ class MainActivity : Activity() {
             list.setSelector(android.R.color.transparent)
             list.adapter = listAdapter
             list.setOnItemClickListener { _, _, pos, _ ->
-                val key = items[pos].key
-                push { ChatScreen(key) }
+                if (pos in items.indices) {
+                    val key = items[pos].key
+                    push { ChatScreen(key) }
+                }
             }
             empty.gravity = Gravity.CENTER
 
@@ -344,7 +390,7 @@ class MainActivity : Activity() {
 
         private fun applyFilter() {
             val now = System.currentTimeMillis()
-            val all = MeshRuntime.conversations()
+            val all = try { MeshRuntime.conversations() } catch (_: Exception) { emptyList() }
             items = all.filter { c ->
                 val isNearby = c.peer != null && (now - c.peer.lastSeen < 180_000)
                 val matchesChip = when (filterMode) {
@@ -428,7 +474,7 @@ class MainActivity : Activity() {
                 else -> { statusTv.text = "● $links links · $reachable nearby"; statusTv.setTextColor(pal.ok) }
             }
             applyFilter()
-            val upd = Updater.available(ctx)
+            val upd = try { Updater.available(ctx) } catch (_: Exception) { false }
             banner.visibility = if (upd) View.VISIBLE else View.GONE
             if (upd) banner.text = if (Updater.busy) Updater.status else "⬆  New version available (build ${Updater.latestBuild}). Tap to update"
         }
@@ -901,7 +947,7 @@ class MainActivity : Activity() {
         }
 
         private fun onUpdateClick() {
-            val again = { runOnUiThread { screen?.refresh() } }
+            val again = { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
             if (Updater.available(ctx)) Updater.install(ctx, again) else Updater.check(ctx, again)
         }
 
