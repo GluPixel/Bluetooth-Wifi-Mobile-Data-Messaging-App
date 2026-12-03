@@ -241,8 +241,6 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bg)
                 addView(header)
                 addView(banner, lp(MATCH, WRAP, 0f, dp(14), dp(10), dp(14), dp(2)))
-                // The public-room row means the adapter is never truly empty. Keep the
-                // nearby-devices hint above the list instead of below a weighted ListView.
                 addView(empty, lp(MATCH, WRAP, 0f, dp(24), dp(10), dp(24), dp(8)))
                 addView(list, lp(MATCH, 0, 1f))
             }
@@ -399,16 +397,33 @@ class MainActivity : Activity() {
                 setPadding(dp(13), dp(8), dp(13), dp(6))
                 background = Ui.round(if (m.mine) pal.mine else pal.them, dp(18).toFloat())
             }
-            if (isPublic && !m.mine) col.addView(label(m.author, 12f, Ui.avatarColor(m.afp), true))
-            col.addView(label(m.text, 16f, if (m.mine) pal.mineText else pal.themText).apply { maxWidth = max })
+            if (isPublic && !m.mine) {
+                col.addView(
+                    label(m.author, 12f, Ui.avatarColor(m.afp), true).apply {
+                        maxWidth = max
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    lp(WRAP, WRAP, 0f, 0, 0, 0, dp(2)),
+                )
+            }
+            val msgTv = label(m.text, 16f, if (m.mine) pal.mineText else pal.themText).apply {
+                maxWidth = max
+                setTextIsSelectable(true)
+            }
+            col.addView(msgTv, lp(WRAP, WRAP))
             val ticks = if (m.mine && m.priv) (if (m.delivered) "  ✓✓" else "  ✓") else ""
-            col.addView(label(Ui.timeText(m.ts) + ticks, 11f, if (m.mine) 0xCCFFFFFF.toInt() else pal.sub).apply {
-                gravity = Gravity.END
-            }, lp(WRAP, WRAP, 0f, 0, dp(2), 0, 0).apply { gravity = Gravity.END })
+            col.addView(
+                label(Ui.timeText(m.ts) + ticks, 11f, if (m.mine) 0xCCFFFFFF.toInt() else pal.sub).apply {
+                    gravity = Gravity.END
+                },
+                lp(WRAP, WRAP, 0f, 0, dp(2), 0, 0).apply { gravity = Gravity.END },
+            )
             return LinearLayout(ctx).apply {
+                layoutParams = AbsListView.LayoutParams(MATCH, WRAP)
                 gravity = if (m.mine) Gravity.END else Gravity.START
                 setPadding(dp(10), dp(3), dp(10), dp(3))
-                addView(col)
+                addView(col, lp(WRAP, WRAP))
             }
         }
 
