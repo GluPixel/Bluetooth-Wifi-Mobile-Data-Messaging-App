@@ -9,6 +9,7 @@ import mesh.Node
 import mesh.Packet
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -35,9 +36,11 @@ class BleMesh(
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val DEFAULT_FRAME = 20   // ATT default MTU (23) minus 3: the safe size before negotiation
         const val WANT_MTU = 247
-        const val MAX_FRAME = 200
+        const val MAX_FRAME = 180
         const val MAX_LINKS = 6        // Android allows about 7 simultaneous BLE connections
         const val COMPANY = 0xFFFF     // manufacturer-data id we use to advertise our short id
+        private const val TX_TIMEOUT_MS = 1500L
+        private const val RETRY_DELAY_MS = 60L
     }
 
     private val io = Executors.newSingleThreadScheduledExecutor()
@@ -66,19 +69,63 @@ class BleMesh(
 
     private fun frameFor(mtu: Int) = (mtu - 3).coerceIn(DEFAULT_FRAME, MAX_FRAME)
 
-    /** BLE allows one operation in flight per connection, so frames wait in a queue. */
+    /**
+     * BLE allows one operation in flight per connection, so frames wait in a queue.
+     * Includes a timeout guard so a dropped callback on a device stack never permanently stalls later frames.
+     */
     private inner class Channel(val write: (ByteArray) -> Boolean) {
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
+        private var watchdog: ScheduledFuture<*>? = null
         var dead = false
-        fun enqueue(f: ByteArray) { queue.addLast(f); pump() }
-        fun done() { busy = false; pump() }
+
+        fun enqueue(f: ByteArray) {
+            if (dead) return
+            queue.addLast(f.copyOf())
+            pump()
+        }
+
+        fun done() {
+            if (dead) return
+            watchdog?.cancel(false)
+            watchdog = null
+            busy = false
+            pump()
+        }
+
+        fun close() {
+            dead = true
+            watchdog?.cancel(false)
+            watchdog = null
+            queue.clear()
+            busy = false
+        }
+
         private fun pump() {
             if (busy || dead) return
             val f = queue.firstOrNull() ?: return
             busy = true
-            if (write(f)) { queue.removeFirst(); framesOut.incrementAndGet() }
-            else { busy = false; io.schedule(Runnable { pump() }, 50, TimeUnit.MILLISECONDS) } // stack busy: retry
+            val started = try {
+                write(f)
+            } catch (_: Throwable) {
+                false
+            }
+            if (started) {
+                queue.removeFirst()
+                framesOut.incrementAndGet()
+                watchdog?.cancel(false)
+                watchdog = io.schedule({
+                    if (!dead && busy) {
+                        busy = false
+                        pump()
+                    }
+                }, TX_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } else {
+                busy = false
+                watchdog?.cancel(false)
+                watchdog = null
+                io.schedule({ pump() }, RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
+            }
         }
     }
 
@@ -86,17 +133,24 @@ class BleMesh(
 
     fun start() {
         val a = adapter
-        if (a == null || !a.isEnabled) { onStatus("Bluetooth is off"); return }
+        if (a == null || !a.isEnabled) {
+            onStatus("Bluetooth is off")
+            return
+        }
         io.execute {
             server = manager.openGattServer(context, serverCb)
             val ch = BluetoothGattCharacteristic(
                 CHAR,
                 BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
-                    BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                    BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
                 BluetoothGattCharacteristic.PERMISSION_WRITE,
             )
             ch.addDescriptor(
-                BluetoothGattDescriptor(CCCD, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)
+                BluetoothGattDescriptor(
+                    CCCD,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+                ),
             )
             serverChar = ch
             val svc = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -104,13 +158,22 @@ class BleMesh(
             server?.addService(svc)
         }
         val adv = a.bluetoothLeAdvertiser
-        if (adv == null) onStatus("this phone can't advertise over BLE") else adv.startAdvertising(
-            AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setConnectable(true).build(),
-            AdvertiseData.Builder().setIncludeDeviceName(false)
-                .addServiceUuid(ParcelUuid(SERVICE)).addManufacturerData(COMPANY, myHash).build(),
-            advCb,
-        )
+        if (adv == null) {
+            onStatus("this phone can't advertise over BLE")
+        } else {
+            adv.startAdvertising(
+                AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setConnectable(true)
+                    .build(),
+                AdvertiseData.Builder()
+                    .setIncludeDeviceName(false)
+                    .addServiceUuid(ParcelUuid(SERVICE))
+                    .addManufacturerData(COMPANY, myHash)
+                    .build(),
+                advCb,
+            )
+        }
         a.bluetoothLeScanner?.startScan(
             listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()),
             ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
@@ -123,11 +186,17 @@ class BleMesh(
         adapter?.bluetoothLeScanner?.stopScan(scanCb)
         adapter?.bluetoothLeAdvertiser?.stopAdvertising(advCb)
         io.execute {
-            gatts.values.forEach { it.close() }; gatts.clear()
-            channels.values.forEach { it.dead = true }; channels.clear()
-            clientMtu.clear(); serverMtu.clear(); discovering.clear(); waiting.clear()
+            gatts.values.forEach { it.close() }
+            gatts.clear()
+            channels.values.forEach { it.close() }
+            channels.clear()
+            clientMtu.clear()
+            serverMtu.clear()
+            discovering.clear()
+            waiting.clear()
             onLinks(0)
-            server?.close(); server = null
+            server?.close()
+            server = null
         }
     }
 
@@ -135,10 +204,11 @@ class BleMesh(
     private val advCb = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) { onStatus("advertising failed ($errorCode)") }
     }
+
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, r: ScanResult) {
             val d = r.device
-            val theirs = r.scanRecord?.getManufacturerSpecificData(COMPANY)
+            val theirs = r.scanRecord?.getManufacturerSpecificData(COMPANY)?.copyOf()
             io.execute { maybeConnect(d, theirs) }
         }
     }
@@ -158,12 +228,14 @@ class BleMesh(
             val c = compare(myHash, theirs)
             if (c == 0) return
             if (c > 0) {
-                // The other phone has the lower id, so IT connects to US (one link per pair, not two).
-                // If nothing has happened after a while, connect ourselves.
-                if (waiting.add(a)) io.schedule(Runnable {
-                    waiting.remove(a)
-                    if (!gatts.containsKey(a) && channels.isEmpty()) connect(dev)
-                }, 20, TimeUnit.SECONDS)
+                if (waiting.add(a)) {
+                    io.schedule({
+                        waiting.remove(a)
+                        if (!gatts.containsKey(a) && !channels.containsKey("s:$a") && !channels.containsKey("c:$a")) {
+                            connect(dev)
+                        }
+                    }, 10, TimeUnit.SECONDS)
+                }
                 return
             }
         }
@@ -171,12 +243,17 @@ class BleMesh(
     }
 
     private fun connect(dev: BluetoothDevice) {
+        if (gatts.containsKey(dev.address)) return
         onStatus("connecting to ${dev.address}")
         gatts[dev.address] = dev.connectGatt(context, false, gattCb, BluetoothDevice.TRANSPORT_LE)
     }
 
     private fun startDiscovery(g: BluetoothGatt) {
-        if (discovering.add(g.device.address)) g.discoverServices()
+        val addr = g.device.address
+        if (!gatts.containsKey(addr)) return
+        if (discovering.add(addr)) {
+            g.discoverServices()
+        }
     }
 
     // ---- we are the client ----
@@ -184,49 +261,74 @@ class BleMesh(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                if (!g.requestMtu(WANT_MTU)) io.execute { startDiscovery(g) }
-                io.schedule(Runnable { startDiscovery(g) }, 3, TimeUnit.SECONDS) // don't wait forever for the MTU reply
-            } else io.execute { dropClient(g) }
+                io.execute {
+                    if (!g.requestMtu(WANT_MTU)) {
+                        startDiscovery(g)
+                    } else {
+                        io.schedule({ startDiscovery(g) }, 1200, TimeUnit.MILLISECONDS)
+                    }
+                }
+            } else {
+                io.execute { dropClient(g) }
+            }
         }
+
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             io.execute {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     clientMtu[g.device.address] = mtu
-                    node.setFrameSize("c:${g.device.address}", frameFor(mtu))
-                    onStatus("link speed set: ${frameFor(mtu)} bytes per packet")
+                    val fs = frameFor(mtu)
+                    node.setFrameSize("c:${g.device.address}", fs)
+                    onStatus("link speed set: $fs bytes per packet")
                 }
                 startDiscovery(g)
             }
         }
+
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                io.execute { dropClient(g) }
+                return
+            }
             val c = g.getService(SERVICE)?.getCharacteristic(CHAR)
             val d = c?.getDescriptor(CCCD)
-            if (c == null || d == null) { g.disconnect(); return }
+            if (c == null || d == null) {
+                io.execute { dropClient(g) }
+                return
+            }
             g.setCharacteristicNotification(c, true)
             d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             g.writeDescriptor(d)
         }
+
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) { g.disconnect(); return }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                io.execute { dropClient(g) }
+                return
+            }
             io.execute {
                 val c = g.getService(SERVICE)?.getCharacteristic(CHAR) ?: return@execute
                 val id = "c:${g.device.address}"
+                if (channels.containsKey(id)) return@execute
                 channels[id] = Channel { f ->
                     c.value = f
-                    c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     g.writeCharacteristic(c)
                 }
-                node.neighborUp(id, frameFor(clientMtu[g.device.address] ?: 23))
-                onStatus("connected to a phone")
+                val fs = frameFor(clientMtu[g.device.address] ?: 23)
+                node.neighborUp(id, fs)
+                onStatus("connected to a phone ($fs B frame)")
                 onLinks(channels.size)
                 onLinkUp()
             }
         }
+
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            val v = c.value ?: return
+            val v = c.value?.copyOf() ?: return
             framesIn.incrementAndGet()
             io.execute { node.onFrame("c:${g.device.address}", v) }
         }
+
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
             io.execute { channels["c:${g.device.address}"]?.done() }
         }
@@ -235,36 +337,45 @@ class BleMesh(
     private fun dropClient(g: BluetoothGatt) {
         val a = g.device.address
         val id = "c:$a"
-        channels.remove(id)?.dead = true
+        channels.remove(id)?.close()
         node.neighborDown(id)
-        gatts.remove(a); clientMtu.remove(a); discovering.remove(a)
+        gatts.remove(a)
+        clientMtu.remove(a)
+        discovering.remove(a)
         onLinks(channels.size)
         onStatus("a phone disconnected")
-        g.close()
+        try { g.close() } catch (_: Throwable) {}
     }
 
     // ---- we are the server ----
     private val serverCb = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(d: BluetoothDevice, status: Int, newState: Int) {
-            if (newState != BluetoothProfile.STATE_CONNECTED) io.execute {
-                val id = "s:${d.address}"
-                channels.remove(id)?.dead = true
-                node.neighborDown(id)
-                serverMtu.remove(d.address)
-                onLinks(channels.size)
+            if (newState != BluetoothProfile.STATE_CONNECTED) {
+                io.execute {
+                    val id = "s:${d.address}"
+                    channels.remove(id)?.close()
+                    node.neighborDown(id)
+                    serverMtu.remove(d.address)
+                    onLinks(channels.size)
+                }
             }
         }
+
         override fun onMtuChanged(d: BluetoothDevice, mtu: Int) {
             io.execute {
                 serverMtu[d.address] = mtu
-                node.setFrameSize("s:${d.address}", frameFor(mtu))
+                val fs = frameFor(mtu)
+                node.setFrameSize("s:${d.address}", fs)
             }
         }
+
         override fun onDescriptorWriteRequest(
             d: BluetoothDevice, requestId: Int, desc: BluetoothGattDescriptor,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray,
         ) {
-            if (responseNeeded) server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            if (responseNeeded) {
+                server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            }
             if (desc.uuid != CCCD) return
             io.execute {
                 val id = "s:${d.address}"
@@ -274,20 +385,26 @@ class BleMesh(
                     sc.value = f
                     server?.notifyCharacteristicChanged(d, sc, false) ?: false
                 }
-                node.neighborUp(id, frameFor(serverMtu[d.address] ?: 23))
-                onStatus("a phone connected to us")
+                val fs = frameFor(serverMtu[d.address] ?: 23)
+                node.neighborUp(id, fs)
+                onStatus("a phone connected to us ($fs B frame)")
                 onLinks(channels.size)
                 onLinkUp()
             }
         }
+
         override fun onCharacteristicWriteRequest(
             d: BluetoothDevice, requestId: Int, c: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray,
         ) {
-            if (responseNeeded) server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            val copied = value.copyOf()
+            if (responseNeeded) {
+                server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, offset, copied)
+            }
             framesIn.incrementAndGet()
-            io.execute { node.onFrame("s:${d.address}", value) }
+            io.execute { node.onFrame("s:${d.address}", copied) }
         }
+
         override fun onNotificationSent(d: BluetoothDevice, status: Int) {
             io.execute { channels["s:${d.address}"]?.done() }
         }
