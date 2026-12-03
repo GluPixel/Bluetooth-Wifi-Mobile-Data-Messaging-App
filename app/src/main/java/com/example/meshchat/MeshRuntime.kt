@@ -17,7 +17,7 @@ import java.util.Collections
 
 /**
  * Lives as long as the app process. MeshService keeps it running with the screen off;
- * the Activity only reads from it and calls the send/profile/contact functions.
+ * the Activity only reads from it and calls the send/profile/contact/reaction functions.
  */
 object MeshRuntime {
     class Convo(
@@ -82,7 +82,6 @@ object MeshRuntime {
         synchronized(diagLines) { diagLines.addLast(Ui.clock() + " " + s); while (diagLines.size > 40) diagLines.removeFirst() }
     }
 
-    /** Plain-text connection log, shown on the Profile screen to help find problems. */
     fun diag(): String {
         val head = ble?.diag() ?: "mesh is off"
         val lines = synchronized(diagLines) { diagLines.takeLast(14).joinToString("\n") }
@@ -96,6 +95,12 @@ object MeshRuntime {
     fun messages(conv: String): List<Msg> = store.messages(conv)
     fun markRead(conv: String) = store.markRead(conv)
     fun isSaved(fp: String): Boolean = savedFps.contains(fp)
+
+    fun deleteMessage(rowId: Long) {
+        if (!inited) return
+        store.deleteMsg(rowId)
+        ui?.invoke()
+    }
 
     @Synchronized
     fun setSaved(fp: String, saved: Boolean) {
@@ -142,12 +147,7 @@ object MeshRuntime {
             existing != null && existing.name.isNotBlank() && existing.name != "unknown" -> existing.name
             else -> "contact-" + fp.replace("-", "").take(6)
         }
-        val contact = Messenger.Peer(
-            pubBytes,
-            finalName,
-            existing?.avatar,
-            existing?.lastSeen ?: 0L,
-        )
+        val contact = Messenger.Peer(pubBytes, finalName, existing?.avatar, existing?.lastSeen ?: 0L)
         savedFps.add(fp)
         store.savePeer(contact, true)
 
@@ -173,15 +173,7 @@ object MeshRuntime {
             } else {
                 (if (last.mine) "You: " else "") + last.text
             }
-            Convo(
-                p.fingerprint,
-                p.name,
-                p,
-                preview,
-                last?.ts ?: 0L,
-                store.unread(p.fingerprint),
-                isSavedPeer,
-            )
+            Convo(p.fingerprint, p.name, p, preview, last?.ts ?: 0L, store.unread(p.fingerprint), isSavedPeer)
         }.sortedWith(
             compareByDescending<Convo> { it.ts }
                 .thenByDescending { it.saved }
@@ -212,17 +204,43 @@ object MeshRuntime {
                     messenger?.peers()?.forEach { store.savePeer(it) }
                     ui?.invoke()
                 }
+
                 override fun onChat(from: Messenger.Peer, text: String, isPrivate: Boolean, msgId: String?) {
+                    onReply(from, text, isPrivate, msgId, "", "", "")
+                }
+
+                override fun onReply(
+                    from: Messenger.Peer,
+                    text: String,
+                    isPrivate: Boolean,
+                    msgId: String?,
+                    replyToId: String,
+                    replyToAuthor: String,
+                    replyToText: String,
+                ) {
                     val conv = if (isPrivate) from.fingerprint else "public"
                     val visible = ui != null && openConv == conv
                     store.savePeer(from)
-                    store.addMsg(conv, false, System.currentTimeMillis(), text, isPrivate, msgId, from.name, from.fingerprint, visible)
+                    store.addMsg(
+                        conv, false, System.currentTimeMillis(), text, isPrivate, msgId,
+                        from.name, from.fingerprint, visible, replyToId, replyToAuthor, replyToText,
+                    )
                     if (ui == null) {
                         notifyMsg(conv, if (isPrivate) from.name else "Public room", if (isPrivate) text else "${from.name}: $text")
                     }
                     ui?.invoke()
                 }
-                override fun onDelivered(msgId: String) { store.markDelivered(msgId); ui?.invoke() }
+
+                override fun onReaction(from: Messenger.Peer, targetMsgId: String, emoji: String, isPrivate: Boolean) {
+                    store.savePeer(from)
+                    store.toggleReaction(targetMsgId, -1L, emoji, from.fingerprint)
+                    ui?.invoke()
+                }
+
+                override fun onDelivered(msgId: String) {
+                    store.markDelivered(msgId)
+                    ui?.invoke()
+                }
             },
         )
         m.restorePeers(cached)
@@ -247,21 +265,42 @@ object MeshRuntime {
         ui?.invoke()
     }
 
-    fun sendPublic(text: String): Boolean {
+    fun sendPublic(text: String, replyTo: Msg? = null): Boolean {
         val m = messenger ?: return false
-        m.sendPublic(text)
-        store.addMsg("public", true, System.currentTimeMillis(), text, false, null, name, fingerprint(), true)
+        val rId = replyTo?.mid ?: ""
+        val rAuth = replyTo?.let { if (it.mine) name else it.author } ?: ""
+        val rTxt = replyTo?.text?.take(120) ?: ""
+        m.sendPublicReply(text, rId, rAuth, rTxt)
+        store.addMsg("public", true, System.currentTimeMillis(), text, false, null, name, fingerprint(), true, rId, rAuth, rTxt)
         ui?.invoke()
         return true
     }
 
-    fun sendPrivate(fp: String, text: String): Boolean {
+    fun sendPrivate(fp: String, text: String, replyTo: Msg? = null): Boolean {
         val m = messenger ?: return false
         val p = m.peers().firstOrNull { it.fingerprint == fp } ?: return false
-        val id = m.sendPrivate(p, text) ?: return false
-        store.addMsg(fp, true, System.currentTimeMillis(), text, true, id, name, fingerprint(), true)
+        val rId = replyTo?.mid ?: ""
+        val rAuth = replyTo?.let { if (it.mine) name else it.author } ?: ""
+        val rTxt = replyTo?.text?.take(120) ?: ""
+        val id = m.sendPrivateReply(p, text, rId, rAuth, rTxt) ?: return false
+        store.addMsg(fp, true, System.currentTimeMillis(), text, true, id, name, fingerprint(), true, rId, rAuth, rTxt)
         ui?.invoke()
         return true
+    }
+
+    fun sendReaction(conv: String, target: Msg, emoji: String) {
+        if (!inited) return
+        val meFp = fingerprint()
+        store.toggleReaction(target.mid, target.id, emoji, meFp)
+        if (!target.mid.isNullOrBlank()) {
+            if (conv == "public") {
+                messenger?.sendReaction(null, target.mid, emoji)
+            } else {
+                val p = peer(conv)
+                if (p != null) messenger?.sendReaction(p, target.mid, emoji)
+            }
+        }
+        ui?.invoke()
     }
 
     fun setProfile(newName: String, newAvatar: ByteArray?) {
@@ -291,12 +330,13 @@ object MeshRuntime {
         val priv = prefs.getString("priv", null)
         val pub = prefs.getString("pub", null)
         if (priv != null && pub != null) {
-            try { return Identity.load(unhex(priv), unhex(pub)) } catch (e: Exception) { /* make a new one below */ }
+            try { return Identity.load(unhex(priv), unhex(pub)) } catch (_: Exception) {}
         }
         val id = Identity.generate()
         prefs.edit().putString("priv", hex(id.privBytes())).putString("pub", hex(id.pub)).apply()
         return id
     }
+
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
     private fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 }

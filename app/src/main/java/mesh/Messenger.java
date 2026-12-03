@@ -1,227 +1,576 @@
 package mesh;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
 import java.security.SecureRandom;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * Chat logic on top of Node: profiles, public room, end-to-end encrypted private messages, delivery receipts.
- * Announces, avatars and public messages are signed, so nobody can pose as someone else's name, photo or messages.
+ * Signed public broadcasts, ECDH-sealed private chats, delivery receipts,
+ * reply metadata, and emoji reactions over mesh packets.
  */
 public final class Messenger {
-    public interface Sender { void send(byte[] recipient, byte[] payload); }
-    public interface Listener {
-        void onPeersChanged();
-        /** msgId is null for public messages. from may be a placeholder named "unknown". */
-        void onChat(Peer from, String text, boolean isPrivate, String msgId);
-        void onDelivered(String msgId);
-    }
-
     public static final class Peer {
-        public final byte[] pub, hash;
+        public final byte[] pub;
         public final String fingerprint;
-        public volatile String name;
-        public volatile byte[] avatar;
-        public volatile long lastSeen; // local clock, ms; 0 = never seen since restore
-        volatile long nameTs, avatarTs;
+        public String name;
+        public byte[] avatar;
+        public long lastSeen;
 
         public Peer(byte[] pub, String name, byte[] avatar, long lastSeen) {
-            this.pub = pub; this.hash = Crypto.hash4(pub); this.fingerprint = Crypto.fingerprint(pub);
-            this.name = name; this.avatar = avatar; this.lastSeen = lastSeen;
+            this.pub = pub;
+            this.fingerprint = Crypto.fingerprint(pub);
+            this.name = (name == null || name.isBlank()) ? "unknown" : name;
+            this.avatar = avatar;
+            this.lastSeen = lastSeen;
         }
-        @Override public String toString() { return name + " (" + fingerprint.substring(0, 9) + ")"; }
     }
 
-    public static final int MAX_AVATAR = 3000;
-    private static final byte ANNOUNCE = 1, PUBLIC = 2, PRIVATE = 3, AVATAR = 4;
-    private static final int KIND_TEXT = 0, KIND_ACK = 1;
+    public interface Sender {
+        void send(byte[] recipient, byte[] payload);
+    }
 
-    private final Identity me;
+    public interface Listener {
+        void onPeersChanged();
+        void onChat(Peer from, String text, boolean isPrivate, String msgId);
+        void onDelivered(String msgId);
+
+        default void onReply(Peer from, String text, boolean isPrivate, String msgId,
+                             String replyToId, String replyToAuthor, String replyToText) {
+            onChat(from, text, isPrivate, msgId);
+        }
+
+        default void onReaction(Peer from, String targetMsgId, String emoji, boolean isPrivate) {}
+    }
+
+    private static final byte T_ANNOUNCE = 1;
+    private static final byte T_PUBLIC = 2;
+    private static final byte T_PRIVATE = 3;
+    private static final byte T_DELIVERED = 4;
+    private static final byte T_AVATAR = 5;
+    private static final byte T_REACTION = 6;
+
+    private static final byte KIND_TEXT = 1;
+    private static final byte KIND_REPLY = 2;
+    private static final byte KIND_REACTION = 3;
+
+    private static final int MAX_BODY = 900;
+    private static final int MAX_AVATAR = 12_000;
+    private static final int MAX_SEEN = 2048;
+    private static final long MAX_SKEW_MS = 10 * 60_000L;
+
+    private final Identity id;
+    private String name;
+    private byte[] avatar;
     private final Sender sender;
     private final Listener listener;
-    private final SecureRandom rnd = new SecureRandom();
-    private volatile String name;
-    private volatile byte[] avatar;
-    private final Map<String, Peer> peers = new LinkedHashMap<String, Peer>();
-    private final Set<String> seen = Collections.newSetFromMap(new LinkedHashMap<String, Boolean>() {
-        protected boolean removeEldestEntry(Map.Entry<String, Boolean> e) { return size() > 4096; }
-    });
+    private final SecureRandom rng = new SecureRandom();
+    private final Map<String, Peer> peers = new LinkedHashMap<>();
+    private final Map<String, Long> seenIds = new LinkedHashMap<>(MAX_SEEN, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > MAX_SEEN;
+        }
+    };
 
-    public Messenger(Identity me, String name, byte[] avatar, Sender sender, Listener listener) {
-        this.me = me; this.name = clean(name); this.avatar = avatar; this.sender = sender; this.listener = listener;
+    public Messenger(Identity id, String name, byte[] avatar, Sender sender, Listener listener) {
+        this.id = id;
+        this.name = (name == null || name.isBlank()) ? "anon" : name;
+        this.avatar = avatar;
+        this.sender = sender;
+        this.listener = listener;
     }
 
-    public synchronized List<Peer> peers() { return new ArrayList<Peer>(peers.values()); }
-    public synchronized void restorePeers(Collection<Peer> saved) { for (Peer p : saved) peers.put(p.fingerprint, p); }
-
-    // ---------- sending ----------
-
-    public void announce() {
-        byte[] p = signed(ANNOUNCE, "ann", name.getBytes(StandardCharsets.UTF_8));
-        if (p != null) sender.send(Packet.BROADCAST, p);
-    }
-
-    public void announceAvatar() {
-        byte[] a = avatar;
-        if (a == null || a.length == 0 || a.length > MAX_AVATAR) return;
-        byte[] p = signed(AVATAR, "avt", a);
-        if (p != null) sender.send(Packet.BROADCAST, p);
-    }
-
-    public void setProfile(String newName, byte[] newAvatar) {
-        boolean avatarChanged = !Arrays.equals(avatar, newAvatar);
-        name = clean(newName); avatar = newAvatar;
+    public synchronized void setProfile(String newName, byte[] newAvatar) {
+        if (newName != null && !newName.isBlank()) this.name = newName.trim();
+        this.avatar = newAvatar;
         announce();
-        if (avatarChanged) announceAvatar();
+        announceAvatar();
     }
 
-    /** Public room: readable by everyone nearby, but signed so the sender can't be faked. */
-    public void sendPublic(String text) {
-        byte[] p = signed(PUBLIC, "pub", text.getBytes(StandardCharsets.UTF_8));
-        if (p != null) sender.send(Packet.BROADCAST, p);
+    public synchronized List<Peer> peers() {
+        List<Peer> list = new ArrayList<>(peers.values());
+        list.sort(Comparator.comparingLong((Peer p) -> p.lastSeen).reversed());
+        return list;
     }
 
-    /** Returns the message id (for delivery ticks), or null if it couldn't be encrypted. */
-    public String sendPrivate(Peer to, String text) {
+    public synchronized void restorePeers(List<Peer> saved) {
+        if (saved == null) return;
+        boolean changed = false;
+        for (Peer p : saved) {
+            if (p == null || p.pub == null || p.pub.length != Crypto.PUB_LEN) continue;
+            if (Arrays.equals(p.pub, id.pub)) continue;
+            Peer cur = peers.get(p.fingerprint);
+            if (cur == null) {
+                peers.put(p.fingerprint, new Peer(p.pub.clone(), p.name, p.avatar, p.lastSeen));
+                changed = true;
+            } else {
+                if (p.lastSeen > cur.lastSeen) {
+                    cur.lastSeen = p.lastSeen;
+                    changed = true;
+                }
+                if ((cur.name == null || cur.name.equals("unknown")) && p.name != null && !p.name.isBlank()) {
+                    cur.name = p.name;
+                    changed = true;
+                }
+                if (cur.avatar == null && p.avatar != null) {
+                    cur.avatar = p.avatar.clone();
+                    changed = true;
+                }
+            }
+        }
+        if (changed && listener != null) listener.onPeersChanged();
+    }
+
+    public synchronized void announce() {
+        byte[] nb = name.getBytes(StandardCharsets.UTF_8);
+        if (nb.length > 64) nb = Arrays.copyOf(nb, 64);
+        int tsSec = (int) (System.currentTimeMillis() / 1000L);
+        ByteBuffer buf = ByteBuffer.allocate(1 + Crypto.PUB_LEN + 4 + 1 + nb.length);
+        buf.put(T_ANNOUNCE);
+        buf.put(id.pub);
+        buf.putInt(tsSec);
+        buf.put((byte) nb.length);
+        buf.put(nb);
+        byte[] unsigned = buf.array();
         try {
-            byte[] id = new byte[8]; rnd.nextBytes(id);
-            sendSealed(to.pub, id, KIND_TEXT, text.getBytes(StandardCharsets.UTF_8));
-            return hex(id);
+            byte[] sig = id.sign(unsigned);
+            byte[] out = new byte[unsigned.length + 1 + sig.length];
+            System.arraycopy(unsigned, 0, out, 0, unsigned.length);
+            out[unsigned.length] = (byte) sig.length;
+            System.arraycopy(sig, 0, out, unsigned.length + 1, sig.length);
+            sender.send(null, out);
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    public synchronized void announceAvatar() {
+        if (avatar == null || avatar.length == 0 || avatar.length > MAX_AVATAR) return;
+        int tsSec = (int) (System.currentTimeMillis() / 1000L);
+        ByteBuffer buf = ByteBuffer.allocate(1 + Crypto.PUB_LEN + 4 + 2 + avatar.length);
+        buf.put(T_AVATAR);
+        buf.put(id.pub);
+        buf.putInt(tsSec);
+        buf.putShort((short) avatar.length);
+        buf.put(avatar);
+        byte[] unsigned = buf.array();
+        try {
+            byte[] sig = id.sign(unsigned);
+            byte[] out = new byte[unsigned.length + 1 + sig.length];
+            System.arraycopy(unsigned, 0, out, 0, unsigned.length);
+            out[unsigned.length] = (byte) sig.length;
+            System.arraycopy(sig, 0, out, unsigned.length + 1, sig.length);
+            sender.send(null, out);
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    public void sendPublic(String text) {
+        sendPublicReply(text, "", "", "");
+    }
+
+    public synchronized void sendPublicReply(String text, String replyToId, String replyToAuthor, String replyToText) {
+        if (text == null || text.isBlank()) return;
+        byte[] bodyBytes = encodePublicBody(text.trim(), replyToId, replyToAuthor, replyToText);
+        if (bodyBytes.length > MAX_BODY) return;
+        int tsSec = (int) (System.currentTimeMillis() / 1000L);
+        ByteBuffer buf = ByteBuffer.allocate(1 + Crypto.PUB_LEN + 4 + 2 + bodyBytes.length);
+        buf.put(T_PUBLIC);
+        buf.put(id.pub);
+        buf.putInt(tsSec);
+        buf.putShort((short) bodyBytes.length);
+        buf.put(bodyBytes);
+        byte[] unsigned = buf.array();
+        try {
+            byte[] sig = id.sign(unsigned);
+            byte[] out = new byte[unsigned.length + 1 + sig.length];
+            System.arraycopy(unsigned, 0, out, 0, unsigned.length);
+            out[unsigned.length] = (byte) sig.length;
+            System.arraycopy(sig, 0, out, unsigned.length + 1, sig.length);
+            sender.send(null, out);
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    public String sendPrivate(Peer to, String text) {
+        return sendPrivateReply(to, text, "", "", "");
+    }
+
+    public synchronized String sendPrivateReply(Peer to, String text, String replyToId, String replyToAuthor, String replyToText) {
+        if (to == null || to.pub == null || text == null || text.isBlank()) return null;
+        byte[] midBytes = new byte[8];
+        rng.nextBytes(midBytes);
+        String msgId = hex(midBytes);
+        byte[] inner = encodeInnerPayload(midBytes, text.trim(), replyToId, replyToAuthor, replyToText);
+        if (inner.length > MAX_BODY) return null;
+        try {
+            PublicKey recipientKey = Crypto.pubFromBytes(to.pub);
+            byte[] sealed = id.sealTo(recipientKey, inner);
+            byte[] toHash = Crypto.hash(to.pub);
+            ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+            out.put(T_PRIVATE);
+            out.put(toHash);
+            out.putShort((short) sealed.length);
+            out.put(sealed);
+            sender.send(toHash, out.array());
+            return msgId;
         } catch (GeneralSecurityException e) {
             return null;
         }
     }
 
-    private void sendSealed(byte[] toPub, byte[] id, int kind, byte[] body) throws GeneralSecurityException {
-        byte[] pt = Crypto.concat(id, new byte[]{(byte) kind}, body);
-        byte[] sealed = Crypto.seal(me.priv, me.pub, toPub, pt);
-        sender.send(Crypto.hash4(toPub), Crypto.concat(new byte[]{PRIVATE}, sealed));
-    }
-
-    // ---------- receiving ----------
-
-    /** Feed this every packet Node delivers to us. */
-    public void onPacket(Packet p) {
-        byte[] b = p.payload;
-        if (b.length == 0) return;
-        switch (b[0]) {
-            case ANNOUNCE: onAnnounce(b); break;
-            case AVATAR: onAvatar(b); break;
-            case PUBLIC: onPublic(b); break;
-            case PRIVATE: onPrivate(p, b); break;
-            default: break;
-        }
-    }
-
-    private void onAnnounce(byte[] b) {
-        Signed s = parseSigned(b, "ann");
-        if (s == null || Arrays.equals(s.pub, me.pub)) return;
-        String nm = clean(new String(s.body, StandardCharsets.UTF_8));
-        boolean changed = false;
-        synchronized (this) {
-            String fp = Crypto.fingerprint(s.pub);
-            Peer p = peers.get(fp);
-            if (p == null) {
-                p = new Peer(s.pub, nm, null, System.currentTimeMillis());
-                p.nameTs = s.ts; peers.put(fp, p); changed = true;
-            } else if (s.ts >= p.nameTs) { // older (replayed) announces are ignored
-                if (s.ts > p.nameTs) p.lastSeen = System.currentTimeMillis();
-                if (!p.name.equals(nm)) { p.name = nm; changed = true; }
-                p.nameTs = s.ts;
+    public synchronized void sendReaction(Peer toOrNull, String targetMsgId, String emoji) {
+        if (targetMsgId == null || targetMsgId.isBlank() || emoji == null || emoji.isBlank()) return;
+        byte[] eb = emoji.trim().getBytes(StandardCharsets.UTF_8);
+        byte[] mb = targetMsgId.trim().getBytes(StandardCharsets.UTF_8);
+        if (eb.length > 16 || mb.length > 64) return;
+        if (toOrNull == null) {
+            int tsSec = (int) (System.currentTimeMillis() / 1000L);
+            ByteBuffer payload = ByteBuffer.allocate(1 + mb.length + 1 + eb.length);
+            payload.put((byte) mb.length);
+            payload.put(mb);
+            payload.put((byte) eb.length);
+            payload.put(eb);
+            byte[] pBytes = payload.array();
+            ByteBuffer buf = ByteBuffer.allocate(1 + Crypto.PUB_LEN + 4 + 2 + pBytes.length);
+            buf.put(T_REACTION);
+            buf.put(id.pub);
+            buf.putInt(tsSec);
+            buf.putShort((short) pBytes.length);
+            buf.put(pBytes);
+            byte[] unsigned = buf.array();
+            try {
+                byte[] sig = id.sign(unsigned);
+                byte[] out = new byte[unsigned.length + 1 + sig.length];
+                System.arraycopy(unsigned, 0, out, 0, unsigned.length);
+                out[unsigned.length] = (byte) sig.length;
+                System.arraycopy(sig, 0, out, unsigned.length + 1, sig.length);
+                sender.send(null, out);
+            } catch (GeneralSecurityException ignored) {
+            }
+        } else if (toOrNull.pub != null) {
+            byte[] midBytes = new byte[8];
+            rng.nextBytes(midBytes);
+            ByteBuffer inner = ByteBuffer.allocate(8 + 1 + 1 + mb.length + 1 + eb.length);
+            inner.put(midBytes);
+            inner.put(KIND_REACTION);
+            inner.put((byte) mb.length);
+            inner.put(mb);
+            inner.put((byte) eb.length);
+            inner.put(eb);
+            try {
+                PublicKey recipientKey = Crypto.pubFromBytes(toOrNull.pub);
+                byte[] sealed = id.sealTo(recipientKey, inner.array());
+                byte[] toHash = Crypto.hash(toOrNull.pub);
+                ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+                out.put(T_PRIVATE);
+                out.put(toHash);
+                out.putShort((short) sealed.length);
+                out.put(sealed);
+                sender.send(toHash, out.array());
+            } catch (GeneralSecurityException ignored) {
             }
         }
-        if (changed) listener.onPeersChanged();
     }
 
-    private void onAvatar(byte[] b) {
-        Signed s = parseSigned(b, "avt");
-        if (s == null || s.body.length > MAX_AVATAR || Arrays.equals(s.pub, me.pub)) return;
-        boolean changed = false;
-        synchronized (this) {
-            String fp = Crypto.fingerprint(s.pub);
-            Peer p = peers.get(fp);
-            if (p == null) { p = new Peer(s.pub, "unknown", null, System.currentTimeMillis()); peers.put(fp, p); }
-            if (s.ts >= p.avatarTs && !Arrays.equals(p.avatar, s.body)) { p.avatar = s.body; p.avatarTs = s.ts; changed = true; }
-        }
-        if (changed) listener.onPeersChanged();
-    }
-
-    private void onPublic(byte[] b) {
-        Signed s = parseSigned(b, "pub");
-        if (s == null || Arrays.equals(s.pub, me.pub)) return;
-        synchronized (this) { if (!seen.add("p" + hex(Arrays.copyOf(Crypto.sha256(b), 8)))) return; }
-        Peer from = peerOrPlaceholder(s.pub);
-        listener.onChat(from, new String(s.body, StandardCharsets.UTF_8), false, null);
-    }
-
-    private void onPrivate(Packet p, byte[] b) {
-        if (!Arrays.equals(p.recipient, me.hash)) return;
-        Crypto.Opened o = Crypto.open(me.priv, me.pub, Arrays.copyOfRange(b, 1, b.length));
-        if (o == null || o.plaintext.length < 9) return; // not for us, tampered, or forged sender
-        byte[] id = Arrays.copyOfRange(o.plaintext, 0, 8);
-        int kind = o.plaintext[8];
-        byte[] body = Arrays.copyOfRange(o.plaintext, 9, o.plaintext.length);
-        synchronized (this) { if (!seen.add("m" + hex(id))) return; } // replayed copy
-        if (kind == KIND_ACK) {
-            if (body.length == 8) listener.onDelivered(hex(body));
-        } else if (kind == KIND_TEXT) {
-            listener.onChat(peerOrPlaceholder(o.senderPub), new String(body, StandardCharsets.UTF_8), true, hex(id));
-            try {
-                byte[] ackId = new byte[8]; rnd.nextBytes(ackId);
-                sendSealed(o.senderPub, ackId, KIND_ACK, id);
-            } catch (GeneralSecurityException ignored) { }
+    public synchronized void onPacket(Packet p) {
+        if (p == null || p.payload == null || p.payload.length < 2) return;
+        byte type = p.payload[0];
+        if (type == T_ANNOUNCE) {
+            handleSigned(p.payload, T_ANNOUNCE);
+        } else if (type == T_AVATAR) {
+            handleSigned(p.payload, T_AVATAR);
+        } else if (type == T_PUBLIC) {
+            handleSigned(p.payload, T_PUBLIC);
+        } else if (type == T_REACTION) {
+            handleSigned(p.payload, T_REACTION);
+        } else if (type == T_PRIVATE) {
+            handlePrivate(p.payload);
+        } else if (type == T_DELIVERED) {
+            handleDelivered(p.payload);
         }
     }
 
-    /** Anyone with a valid signature/decryption becomes a known contact, named "unknown" until their announce arrives. */
-    private synchronized Peer peerOrPlaceholder(byte[] pub) {
+    private void handleSigned(byte[] raw, byte expectedType) {
+        ByteBuffer b = ByteBuffer.wrap(raw);
+        byte type = b.get();
+        if (type != expectedType || b.remaining() < Crypto.PUB_LEN + 4 + 2) return;
+        byte[] pub = new byte[Crypto.PUB_LEN];
+        b.get(pub);
+        int tsSec = b.getInt();
+        int bodyLen = b.getShort() & 0xFFFF;
+        if (b.remaining() < bodyLen + 1) return;
+        byte[] body = new byte[bodyLen];
+        b.get(body);
+        int sigLen = b.get() & 0xFF;
+        if (b.remaining() != sigLen) return;
+        byte[] sig = new byte[sigLen];
+        b.get(sig);
+
+        int unsignedEnd = 1 + Crypto.PUB_LEN + 4 + 2 + bodyLen;
+        byte[] unsigned = Arrays.copyOfRange(raw, 0, unsignedEnd);
+        try {
+            PublicKey pk = Crypto.pubFromBytes(pub);
+            if (!Crypto.verify(pk, unsigned, sig)) return;
+        } catch (GeneralSecurityException e) {
+            return;
+        }
+        if (Arrays.equals(pub, id.pub)) return;
+
+        long now = System.currentTimeMillis();
+        long pktTs = (tsSec & 0xFFFFFFFFL) * 1000L;
+        if (Math.abs(now - pktTs) > MAX_SKEW_MS) return;
+
+        String dedupKey = type + ":" + Crypto.fingerprint(pub) + ":" + tsSec + ":" + shortDigest(body);
+        if (seenIds.containsKey(dedupKey)) return;
+        seenIds.put(dedupKey, now);
+
+        Peer peer = touchPeer(pub, null, null, now);
+        if (type == T_ANNOUNCE) {
+            if (body.length >= 1) {
+                int nLen = Math.min(body[0] & 0xFF, body.length - 1);
+                String n = new String(body, 1, nLen, StandardCharsets.UTF_8).trim();
+                if (!n.isEmpty()) {
+                    peer.name = n;
+                    if (listener != null) listener.onPeersChanged();
+                }
+            }
+        } else if (type == T_AVATAR) {
+            if (body.length >= 2) {
+                int aLen = ((body[0] & 0xFF) << 8) | (body[1] & 0xFF);
+                if (aLen > 0 && aLen <= MAX_AVATAR && body.length >= 2 + aLen) {
+                    peer.avatar = Arrays.copyOfRange(body, 2, 2 + aLen);
+                    if (listener != null) listener.onPeersChanged();
+                }
+            }
+        } else if (type == T_PUBLIC) {
+            DecodedChat dc = decodePublicBody(body);
+            if (dc != null && listener != null) {
+                if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
+                    listener.onReply(peer, dc.text, false, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);
+                } else {
+                    listener.onChat(peer, dc.text, false, dc.msgId);
+                }
+            }
+        } else if (type == T_REACTION) {
+            if (body.length >= 2) {
+                int mLen = body[0] & 0xFF;
+                if (body.length >= 1 + mLen + 1) {
+                    int eLen = body[1 + mLen] & 0xFF;
+                    if (body.length == 1 + mLen + 1 + eLen && mLen > 0 && eLen > 0) {
+                        String targetId = new String(body, 1, mLen, StandardCharsets.UTF_8);
+                        String emoji = new String(body, 2 + mLen, eLen, StandardCharsets.UTF_8);
+                        if (listener != null) listener.onReaction(peer, targetId, emoji, false);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handlePrivate(byte[] raw) {
+        ByteBuffer b = ByteBuffer.wrap(raw);
+        b.get(); // T_PRIVATE
+        if (b.remaining() < Crypto.HASH_LEN + 2) return;
+        byte[] toHash = new byte[Crypto.HASH_LEN];
+        b.get(toHash);
+        int sealedLen = b.getShort() & 0xFFFF;
+        if (b.remaining() != sealedLen) return;
+        byte[] sealed = new byte[sealedLen];
+        b.get(sealed);
+
+        if (!Arrays.equals(toHash, id.hash)) return;
+        try {
+            Crypto.Opened opened = id.openFrom(sealed);
+            byte[] plain = opened.plaintext;
+            if (plain == null || plain.length < 10) return;
+            byte[] midBytes = Arrays.copyOfRange(plain, 0, 8);
+            String msgId = hex(midBytes);
+            if (seenIds.containsKey("p:" + msgId)) return;
+            seenIds.put("p:" + msgId, System.currentTimeMillis());
+
+            byte kind = plain[8];
+            Peer senderPeer = touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
+
+            if (kind == KIND_REACTION) {
+                if (plain.length >= 11) {
+                    int mLen = plain[9] & 0xFF;
+                    if (plain.length >= 10 + mLen + 1) {
+                        int eLen = plain[10 + mLen] & 0xFF;
+                        if (plain.length == 10 + mLen + 1 + eLen && mLen > 0 && eLen > 0) {
+                            String targetId = new String(plain, 10, mLen, StandardCharsets.UTF_8);
+                            String emoji = new String(plain, 11 + mLen, eLen, StandardCharsets.UTF_8);
+                            if (listener != null) listener.onReaction(senderPeer, targetId, emoji, true);
+                        }
+                    }
+                }
+                return;
+            }
+
+            DecodedChat dc = decodeInnerTail(msgId, kind, Arrays.copyOfRange(plain, 9, plain.length));
+            if (dc != null && listener != null) {
+                if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
+                    listener.onReply(senderPeer, dc.text, true, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);
+                } else {
+                    listener.onChat(senderPeer, dc.text, true, dc.msgId);
+                }
+                sendDeliveredAck(senderPeer, midBytes);
+            }
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    private void sendDeliveredAck(Peer to, byte[] midBytes) {
+        if (to == null || to.pub == null) return;
+        try {
+            PublicKey pk = Crypto.pubFromBytes(to.pub);
+            byte[] sealed = id.sealTo(pk, midBytes);
+            byte[] toHash = Crypto.hash(to.pub);
+            ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+            out.put(T_DELIVERED);
+            out.put(toHash);
+            out.putShort((short) sealed.length);
+            out.put(sealed);
+            sender.send(toHash, out.array());
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    private void handleDelivered(byte[] raw) {
+        ByteBuffer b = ByteBuffer.wrap(raw);
+        b.get(); // T_DELIVERED
+        if (b.remaining() < Crypto.HASH_LEN + 2) return;
+        byte[] toHash = new byte[Crypto.HASH_LEN];
+        b.get(toHash);
+        int sealedLen = b.getShort() & 0xFFFF;
+        if (b.remaining() != sealedLen) return;
+        byte[] sealed = new byte[sealedLen];
+        b.get(sealed);
+        if (!Arrays.equals(toHash, id.hash)) return;
+        try {
+            Crypto.Opened opened = id.openFrom(sealed);
+            if (opened.plaintext != null && opened.plaintext.length == 8 && listener != null) {
+                touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
+                listener.onDelivered(hex(opened.plaintext));
+            }
+        } catch (GeneralSecurityException ignored) {
+        }
+    }
+
+    private Peer touchPeer(byte[] pub, String n, byte[] av, long seen) {
         String fp = Crypto.fingerprint(pub);
         Peer p = peers.get(fp);
-        if (p == null) { p = new Peer(pub, "unknown", null, System.currentTimeMillis()); peers.put(fp, p); }
+        if (p == null) {
+            p = new Peer(pub.clone(), n, av, seen);
+            peers.put(fp, p);
+            if (listener != null) listener.onPeersChanged();
+        } else {
+            p.lastSeen = Math.max(p.lastSeen, seen);
+        }
         return p;
     }
 
-    // ---------- signed envelope: [type][pub 65][ts 4][sigLen 1][sig][body] ----------
+    private byte[] encodePublicBody(String text, String rId, String rAuthor, String rText) {
+        byte[] idBytes = new byte[8];
+        rng.nextBytes(idBytes);
+        byte[] inner = encodeInnerPayload(idBytes, text, rId, rAuthor, rText);
+        byte[] out = new byte[8 + inner.length];
+        System.arraycopy(idBytes, 0, out, 0, 8);
+        System.arraycopy(inner, 0, out, 8, inner.length);
+        return out;
+    }
 
-    private byte[] signed(byte type, String label, byte[] body) {
-        try {
-            long ts = System.currentTimeMillis() / 1000;
-            byte[] ts4 = {(byte) (ts >> 24), (byte) (ts >> 16), (byte) (ts >> 8), (byte) ts};
-            byte[] sig = Crypto.sign(me.priv, Crypto.concat(label.getBytes(StandardCharsets.US_ASCII), me.pub, ts4, body));
-            return Crypto.concat(new byte[]{type}, me.pub, ts4, new byte[]{(byte) sig.length}, sig, body);
-        } catch (GeneralSecurityException e) {
-            return null;
+    private byte[] encodeInnerPayload(byte[] mid8, String text, String rId, String rAuthor, String rText) {
+        byte[] tb = text.getBytes(StandardCharsets.UTF_8);
+        boolean hasReply = (rId != null && !rId.isEmpty()) || (rText != null && !rText.isEmpty());
+        byte kind = hasReply ? KIND_REPLY : KIND_TEXT;
+        byte[] rbId = (rId == null ? "" : rId).getBytes(StandardCharsets.UTF_8);
+        byte[] rbAuth = (rAuthor == null ? "" : rAuthor).getBytes(StandardCharsets.UTF_8);
+        byte[] rbTxt = (rText == null ? "" : rText).getBytes(StandardCharsets.UTF_8);
+        if (rbId.length > 64) rbId = Arrays.copyOf(rbId, 64);
+        if (rbAuth.length > 64) rbAuth = Arrays.copyOf(rbAuth, 64);
+        if (rbTxt.length > 160) rbTxt = Arrays.copyOf(rbTxt, 160);
+
+        int extra = hasReply ? (2 + rbId.length + 2 + rbAuth.length + 2 + rbTxt.length) : 0;
+        ByteBuffer buf = ByteBuffer.allocate(mid8.length + 1 + 2 + tb.length + extra);
+        buf.put(mid8);
+        buf.put(kind);
+        buf.putShort((short) tb.length);
+        buf.put(tb);
+        if (hasReply) {
+            buf.putShort((short) rbId.length);
+            buf.put(rbId);
+            buf.putShort((short) rbAuth.length);
+            buf.put(rbAuth);
+            buf.putShort((short) rbTxt.length);
+            buf.put(rbTxt);
+        }
+        return buf.array();
+    }
+
+    private static final class DecodedChat {
+        final String msgId, text, replyToId, replyToAuthor, replyToText;
+        DecodedChat(String msgId, String text, String rId, String rAuth, String rText) {
+            this.msgId = msgId; this.text = text; this.replyToId = rId; this.replyToAuthor = rAuth; this.replyToText = rText;
         }
     }
 
-    private static final class Signed { byte[] pub, body; long ts; }
-
-    private static Signed parseSigned(byte[] b, String label) {
-        int o = 1;
-        if (b.length < o + Crypto.PUB_LEN + 5) return null;
-        byte[] pub = Arrays.copyOfRange(b, o, o + Crypto.PUB_LEN); o += Crypto.PUB_LEN;
-        byte[] ts4 = Arrays.copyOfRange(b, o, o + 4); o += 4;
-        int sl = b[o++] & 0xFF;
-        if (b.length < o + sl) return null;
-        byte[] sig = Arrays.copyOfRange(b, o, o + sl); o += sl;
-        byte[] body = Arrays.copyOfRange(b, o, b.length);
-        if (!Crypto.verify(pub, Crypto.concat(label.getBytes(StandardCharsets.US_ASCII), pub, ts4, body), sig)) return null;
-        Signed s = new Signed();
-        s.pub = pub; s.body = body;
-        s.ts = ((ts4[0] & 0xFFL) << 24) | ((ts4[1] & 0xFFL) << 16) | ((ts4[2] & 0xFFL) << 8) | (ts4[3] & 0xFFL);
-        return s;
+    private DecodedChat decodePublicBody(byte[] body) {
+        if (body.length < 11) return null;
+        String msgId = hex(Arrays.copyOfRange(body, 0, 8));
+        byte kind = body[8];
+        return decodeInnerTail(msgId, kind, Arrays.copyOfRange(body, 9, body.length));
     }
 
-    static String hex(byte[] b) {
-        StringBuilder s = new StringBuilder();
-        for (byte x : b) s.append(String.format("%02x", x));
-        return s.toString();
+    private DecodedChat decodeInnerTail(String msgId, byte kind, byte[] tail) {
+        if (tail.length < 2) return null;
+        int tLen = ((tail[0] & 0xFF) << 8) | (tail[1] & 0xFF);
+        if (tLen <= 0 || tail.length < 2 + tLen) return null;
+        String text = new String(tail, 2, tLen, StandardCharsets.UTF_8);
+        String rId = "", rAuth = "", rTxt = "";
+        int pos = 2 + tLen;
+        if (kind == KIND_REPLY && tail.length >= pos + 6) {
+            int iLen = ((tail[pos] & 0xFF) << 8) | (tail[pos + 1] & 0xFF);
+            pos += 2;
+            if (tail.length >= pos + iLen + 4) {
+                rId = new String(tail, pos, iLen, StandardCharsets.UTF_8);
+                pos += iLen;
+                int aLen = ((tail[pos] & 0xFF) << 8) | (tail[pos + 1] & 0xFF);
+                pos += 2;
+                if (tail.length >= pos + aLen + 2) {
+                    rAuth = new String(tail, pos, aLen, StandardCharsets.UTF_8);
+                    pos += aLen;
+                    int xLen = ((tail[pos] & 0xFF) << 8) | (tail[pos + 1] & 0xFF);
+                    pos += 2;
+                    if (tail.length >= pos + xLen) {
+                        rTxt = new String(tail, pos, xLen, StandardCharsets.UTF_8);
+                    }
+                }
+            }
+        }
+        return new DecodedChat(msgId, text, rId, rAuth, rTxt);
     }
 
-    private static String clean(String s) {
-        StringBuilder out = new StringBuilder();
-        for (char c : s.trim().toCharArray()) if (c >= 32 && c != 127 && out.length() < 24) out.append(c);
-        return out.length() == 0 ? "unnamed" : out.toString();
+    private static String shortDigest(byte[] b) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(b);
+            return hex(Arrays.copyOf(d, 4));
+        } catch (NoSuchAlgorithmException e) {
+            return Integer.toHexString(Arrays.hashCode(b));
+        }
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte v : b) sb.append(String.format("%02x", v));
+        return sb.toString();
     }
 }
