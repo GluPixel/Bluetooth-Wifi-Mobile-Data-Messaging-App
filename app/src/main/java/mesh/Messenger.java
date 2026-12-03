@@ -5,7 +5,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -63,6 +62,7 @@ public final class Messenger {
     private static final byte KIND_REPLY = 2;
     private static final byte KIND_REACTION = 3;
 
+    private static final int RCPT_LEN = Packet.RCPT_LEN;
     private static final int MAX_BODY = 900;
     private static final int MAX_AVATAR = 12_000;
     private static final int MAX_SEEN = 2048;
@@ -143,7 +143,7 @@ public final class Messenger {
         buf.put(nb);
         byte[] unsigned = buf.array();
         try {
-            byte[] sig = id.sign(unsigned);
+            byte[] sig = Crypto.sign(id.priv, unsigned);
             byte[] out = new byte[unsigned.length + 1 + sig.length];
             System.arraycopy(unsigned, 0, out, 0, unsigned.length);
             out[unsigned.length] = (byte) sig.length;
@@ -164,7 +164,7 @@ public final class Messenger {
         buf.put(avatar);
         byte[] unsigned = buf.array();
         try {
-            byte[] sig = id.sign(unsigned);
+            byte[] sig = Crypto.sign(id.priv, unsigned);
             byte[] out = new byte[unsigned.length + 1 + sig.length];
             System.arraycopy(unsigned, 0, out, 0, unsigned.length);
             out[unsigned.length] = (byte) sig.length;
@@ -191,7 +191,7 @@ public final class Messenger {
         buf.put(bodyBytes);
         byte[] unsigned = buf.array();
         try {
-            byte[] sig = id.sign(unsigned);
+            byte[] sig = Crypto.sign(id.priv, unsigned);
             byte[] out = new byte[unsigned.length + 1 + sig.length];
             System.arraycopy(unsigned, 0, out, 0, unsigned.length);
             out[unsigned.length] = (byte) sig.length;
@@ -213,10 +213,9 @@ public final class Messenger {
         byte[] inner = encodeInnerPayload(midBytes, text.trim(), replyToId, replyToAuthor, replyToText);
         if (inner.length > MAX_BODY) return null;
         try {
-            PublicKey recipientKey = Crypto.pubFromBytes(to.pub);
-            byte[] sealed = id.sealTo(recipientKey, inner);
-            byte[] toHash = Crypto.hash(to.pub);
-            ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+            byte[] sealed = Crypto.seal(id.priv, id.pub, to.pub, inner);
+            byte[] toHash = Crypto.hash4(to.pub);
+            ByteBuffer out = ByteBuffer.allocate(1 + RCPT_LEN + 2 + sealed.length);
             out.put(T_PRIVATE);
             out.put(toHash);
             out.putShort((short) sealed.length);
@@ -249,7 +248,7 @@ public final class Messenger {
             buf.put(pBytes);
             byte[] unsigned = buf.array();
             try {
-                byte[] sig = id.sign(unsigned);
+                byte[] sig = Crypto.sign(id.priv, unsigned);
                 byte[] out = new byte[unsigned.length + 1 + sig.length];
                 System.arraycopy(unsigned, 0, out, 0, unsigned.length);
                 out[unsigned.length] = (byte) sig.length;
@@ -268,10 +267,9 @@ public final class Messenger {
             inner.put((byte) eb.length);
             inner.put(eb);
             try {
-                PublicKey recipientKey = Crypto.pubFromBytes(toOrNull.pub);
-                byte[] sealed = id.sealTo(recipientKey, inner.array());
-                byte[] toHash = Crypto.hash(toOrNull.pub);
-                ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+                byte[] sealed = Crypto.seal(id.priv, id.pub, toOrNull.pub, inner.array());
+                byte[] toHash = Crypto.hash4(toOrNull.pub);
+                ByteBuffer out = ByteBuffer.allocate(1 + RCPT_LEN + 2 + sealed.length);
                 out.put(T_PRIVATE);
                 out.put(toHash);
                 out.putShort((short) sealed.length);
@@ -318,12 +316,7 @@ public final class Messenger {
 
         int unsignedEnd = 1 + Crypto.PUB_LEN + 4 + 2 + bodyLen;
         byte[] unsigned = Arrays.copyOfRange(raw, 0, unsignedEnd);
-        try {
-            PublicKey pk = Crypto.pubFromBytes(pub);
-            if (!Crypto.verify(pk, unsigned, sig)) return;
-        } catch (GeneralSecurityException e) {
-            return;
-        }
+        if (!Crypto.verify(pub, unsigned, sig)) return;
         if (Arrays.equals(pub, id.pub)) return;
 
         long now = System.currentTimeMillis();
@@ -379,8 +372,8 @@ public final class Messenger {
     private void handlePrivate(byte[] raw) {
         ByteBuffer b = ByteBuffer.wrap(raw);
         b.get(); // T_PRIVATE
-        if (b.remaining() < Crypto.HASH_LEN + 2) return;
-        byte[] toHash = new byte[Crypto.HASH_LEN];
+        if (b.remaining() < RCPT_LEN + 2) return;
+        byte[] toHash = new byte[RCPT_LEN];
         b.get(toHash);
         int sealedLen = b.getShort() & 0xFFFF;
         if (b.remaining() != sealedLen) return;
@@ -388,53 +381,50 @@ public final class Messenger {
         b.get(sealed);
 
         if (!Arrays.equals(toHash, id.hash)) return;
-        try {
-            Crypto.Opened opened = id.openFrom(sealed);
-            byte[] plain = opened.plaintext;
-            if (plain == null || plain.length < 10) return;
-            byte[] midBytes = Arrays.copyOfRange(plain, 0, 8);
-            String msgId = hex(midBytes);
-            if (seenIds.containsKey("p:" + msgId)) return;
-            seenIds.put("p:" + msgId, System.currentTimeMillis());
+        Crypto.Opened opened = Crypto.open(id.priv, id.pub, sealed);
+        if (opened == null) return;
+        byte[] plain = opened.plaintext;
+        if (plain == null || plain.length < 10) return;
+        byte[] midBytes = Arrays.copyOfRange(plain, 0, 8);
+        String msgId = hex(midBytes);
+        if (seenIds.containsKey("p:" + msgId)) return;
+        seenIds.put("p:" + msgId, System.currentTimeMillis());
 
-            byte kind = plain[8];
-            Peer senderPeer = touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
+        byte kind = plain[8];
+        Peer senderPeer = touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
 
-            if (kind == KIND_REACTION) {
-                if (plain.length >= 11) {
-                    int mLen = plain[9] & 0xFF;
-                    if (plain.length >= 10 + mLen + 1) {
-                        int eLen = plain[10 + mLen] & 0xFF;
-                        if (plain.length == 10 + mLen + 1 + eLen && mLen > 0 && eLen > 0) {
-                            String targetId = new String(plain, 10, mLen, StandardCharsets.UTF_8);
-                            String emoji = new String(plain, 11 + mLen, eLen, StandardCharsets.UTF_8);
-                            if (listener != null) listener.onReaction(senderPeer, targetId, emoji, true);
-                        }
+        if (kind == KIND_REACTION) {
+            if (plain.length >= 11) {
+                int mLen = plain[9] & 0xFF;
+                if (plain.length >= 10 + mLen + 1) {
+                    int eLen = plain[10 + mLen] & 0xFF;
+                    if (plain.length == 10 + mLen + 1 + eLen && mLen > 0 && eLen > 0) {
+                        String targetId = new String(plain, 10, mLen, StandardCharsets.UTF_8);
+                        String emoji = new String(plain, 11 + mLen, eLen, StandardCharsets.UTF_8);
+                        if (listener != null) listener.onReaction(senderPeer, targetId, emoji, true);
                     }
                 }
-                return;
             }
+            return;
+        }
 
-            DecodedChat dc = decodeInnerTail(msgId, kind, Arrays.copyOfRange(plain, 9, plain.length));
-            if (dc != null && listener != null) {
-                if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
-                    listener.onReply(senderPeer, dc.text, true, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);
-                } else {
-                    listener.onChat(senderPeer, dc.text, true, dc.msgId);
-                }
-                sendDeliveredAck(senderPeer, midBytes);
+        DecodedChat dc = decodeInnerTail(msgId, kind, Arrays.copyOfRange(plain, 9, plain.length));
+        if (dc != null && listener != null) {
+            if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
+                listener.onReply(senderPeer, dc.text, true, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);
+            } else {
+                listener.onChat(senderPeer, dc.text, true, dc.msgId);
             }
-        } catch (GeneralSecurityException ignored) {
+            sendDeliveredAck(senderPeer, midBytes);
         }
     }
 
     private void sendDeliveredAck(Peer to, byte[] midBytes) {
         if (to == null || to.pub == null) return;
         try {
-            PublicKey pk = Crypto.pubFromBytes(to.pub);
-            byte[] sealed = id.sealTo(pk, midBytes);
-            byte[] toHash = Crypto.hash(to.pub);
-            ByteBuffer out = ByteBuffer.allocate(1 + Crypto.HASH_LEN + 2 + sealed.length);
+            byte[] sealed = Crypto.seal(id.priv, id.pub, to.pub, midBytes);
+            byte[] toHash = Crypto.hash4(to.pub);
+            ByteBuffer out = ByteBuffer.allocate(1 + RCPT_LEN + 2 + sealed.length);
             out.put(T_DELIVERED);
             out.put(toHash);
             out.putShort((short) sealed.length);
@@ -447,21 +437,18 @@ public final class Messenger {
     private void handleDelivered(byte[] raw) {
         ByteBuffer b = ByteBuffer.wrap(raw);
         b.get(); // T_DELIVERED
-        if (b.remaining() < Crypto.HASH_LEN + 2) return;
-        byte[] toHash = new byte[Crypto.HASH_LEN];
+        if (b.remaining() < RCPT_LEN + 2) return;
+        byte[] toHash = new byte[RCPT_LEN];
         b.get(toHash);
         int sealedLen = b.getShort() & 0xFFFF;
         if (b.remaining() != sealedLen) return;
         byte[] sealed = new byte[sealedLen];
         b.get(sealed);
         if (!Arrays.equals(toHash, id.hash)) return;
-        try {
-            Crypto.Opened opened = id.openFrom(sealed);
-            if (opened.plaintext != null && opened.plaintext.length == 8 && listener != null) {
-                touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
-                listener.onDelivered(hex(opened.plaintext));
-            }
-        } catch (GeneralSecurityException ignored) {
+        Crypto.Opened opened = Crypto.open(id.priv, id.pub, sealed);
+        if (opened != null && opened.plaintext != null && opened.plaintext.length == 8 && listener != null) {
+            touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
+            listener.onDelivered(hex(opened.plaintext));
         }
     }
 
