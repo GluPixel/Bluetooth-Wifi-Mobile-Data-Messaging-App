@@ -53,6 +53,8 @@ object Ui {
         return java.text.SimpleDateFormat(if (same) "HH:mm" else "d MMM", java.util.Locale.getDefault()).format(java.util.Date(ts))
     }
 
+    fun clock(): String = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+
     fun ago(ms: Long): String {
         val s = ms / 1000
         return when {

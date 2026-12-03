@@ -42,7 +42,7 @@ object MeshRuntime {
         private set
 
     private val announcer = object : Runnable {
-        override fun run() { messenger?.announce(); handler.postDelayed(this, 45_000) }
+        override fun run() { messenger?.announce(); handler.postDelayed(this, 60_000) }
     }
     private val avatarAnnouncer = object : Runnable {
         override fun run() { messenger?.announceAvatar(); handler.postDelayed(this, 600_000) }
@@ -62,6 +62,17 @@ object MeshRuntime {
         avatar = prefs.getString("avatar", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
         cached = store.loadPeers()
         inited = true
+    }
+
+    private val diagLines = ArrayDeque<String>()
+    private fun addDiag(s: String) {
+        synchronized(diagLines) { diagLines.addLast(Ui.clock() + " " + s); while (diagLines.size > 40) diagLines.removeFirst() }
+    }
+    /** Plain-text connection log, shown on the Profile screen to help find problems. */
+    fun diag(): String {
+        val head = ble?.diag() ?: "mesh is off"
+        val lines = synchronized(diagLines) { diagLines.takeLast(14).joinToString("\n") }
+        return head + "\n" + lines
     }
 
     fun fingerprint(): String = identity?.fingerprint() ?: ""
@@ -93,8 +104,8 @@ object MeshRuntime {
         val b = BleMesh(
             appCtx, id.hash,
             onMessage = { p -> messenger?.onPacket(p) },
-            onStatus = { ui?.invoke() },
-            onLinkUp = { messenger?.announce() },
+            onStatus = { s -> addDiag(s); ui?.invoke() },
+            onLinkUp = { messenger?.announce(); messenger?.announceAvatar() },
             onLinks = { n -> links = n; ui?.invoke() },
         )
         val m = Messenger(

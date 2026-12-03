@@ -50,6 +50,7 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = if (pal.dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         MeshRuntime.init(this)
+        Updater.check(this) { runOnUiThread { screen?.refresh() } }
         push { HomeScreen() }
         handleIntent(intent)
         if (hasBluetoothPermissions()) startMesh() else requestPermissions(needed(), 1)
@@ -200,6 +201,9 @@ class MainActivity : Activity() {
             14f, pal.sub,
         )
         private var items: List<MeshRuntime.Convo> = emptyList()
+        private val banner: TextView = button("", true) {
+            Updater.install(ctx) { runOnUiThread { screen?.refresh() } }
+        }
 
         private val listAdapter = object : BaseAdapter() {
             override fun getCount() = items.size
@@ -236,8 +240,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(pal.bg)
                 addView(header)
+                addView(banner, lp(MATCH, WRAP, 0f, dp(14), dp(10), dp(14), dp(2)))
+                // The public-room row means the adapter is never truly empty. Keep the
+                // nearby-devices hint above the list instead of below a weighted ListView.
+                addView(empty, lp(MATCH, WRAP, 0f, dp(24), dp(10), dp(24), dp(8)))
                 addView(list, lp(MATCH, 0, 1f))
-                addView(empty, lp(MATCH, WRAP, 0f, dp(32), dp(8), dp(32), dp(32)))
             }
         }
 
@@ -297,6 +304,9 @@ class MainActivity : Activity() {
                 else -> { statusTv.text = "● $links connected · $reachable reachable"; statusTv.setTextColor(pal.ok) }
             }
             empty.visibility = if (MeshRuntime.peers().isEmpty()) View.VISIBLE else View.GONE
+            val upd = Updater.available(ctx)
+            banner.visibility = if (upd) View.VISIBLE else View.GONE
+            if (upd) banner.text = if (Updater.busy) Updater.status else "⬆  New version available (build ${Updater.latestBuild}). Tap to update"
         }
     }
 
@@ -472,6 +482,14 @@ class MainActivity : Activity() {
         private val nameEt = EditText(ctx)
         private val meshStatus = label("", 14f, pal.sub)
         private val toggle: TextView = button("", false) { toggleMesh() }
+        private val updStatus = label("", 14f, pal.text)
+        private val updBtn: TextView = button("Check for updates", false) { onUpdateClick() }
+        private val diagTv = label("", 11f, pal.sub).apply { typeface = Typeface.MONOSPACE; visibility = View.GONE }
+        private var diagOpen = false
+        private val diagBtn: TextView = button("Show connection log", false) {
+            diagOpen = !diagOpen
+            refresh()
+        }
 
         override val root: View = build()
 
@@ -517,13 +535,26 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }, lp(MATCH, WRAP))
 
+            val updCard = card()
+            updCard.addView(label("App updates", 13f, pal.sub, true))
+            updCard.addView(label("You have build ${Updater.currentBuild(ctx)}", 14f, pal.sub), lp(WRAP, WRAP, 0f, 0, dp(4), 0, 0))
+            updCard.addView(updStatus, lp(WRAP, WRAP, 0f, 0, dp(2), 0, dp(12)))
+            updCard.addView(updBtn, lp(MATCH, WRAP))
+
+            val diagCard = card()
+            diagCard.addView(label("Connection log", 13f, pal.sub, true))
+            diagCard.addView(diagTv, lp(WRAP, WRAP, 0f, 0, dp(6), 0, dp(6)))
+            diagCard.addView(diagBtn, lp(MATCH, WRAP, 0f, 0, dp(6), 0, 0))
+
             val body = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16), dp(24), dp(16), dp(32))
                 addView(photoBlock, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(24)))
                 addView(nameCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
                 addView(meshCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
-                addView(bgCard, lp(MATCH, WRAP))
+                addView(bgCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
+                addView(updCard, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(14)))
+                addView(diagCard, lp(MATCH, WRAP))
             }
             val scroll = ScrollView(ctx).apply { addView(body) }
             return LinearLayout(ctx).apply {
@@ -538,6 +569,11 @@ class MainActivity : Activity() {
             val i = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
             @Suppress("DEPRECATION")
             startActivityForResult(i, 7)
+        }
+
+        private fun onUpdateClick() {
+            val again = { runOnUiThread { screen?.refresh() } }
+            if (Updater.available(ctx)) Updater.install(ctx, again) else Updater.check(ctx, again)
         }
 
         private fun saveName() {
@@ -561,6 +597,11 @@ class MainActivity : Activity() {
                 else -> "On. Connected to ${MeshRuntime.links} phone(s)."
             }
             toggle.text = if (MeshRuntime.running) "Stop mesh" else "Start mesh"
+            updStatus.text = Updater.status.ifEmpty { "Not checked yet" }
+            updBtn.text = if (Updater.available(ctx)) "Install build ${Updater.latestBuild}" else "Check for updates"
+            diagTv.visibility = if (diagOpen) View.VISIBLE else View.GONE
+            diagBtn.text = if (diagOpen) "Hide connection log" else "Show connection log"
+            if (diagOpen) diagTv.text = MeshRuntime.diag()
         }
     }
 }
