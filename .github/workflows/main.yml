@@ -12,9 +12,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
       - run: gradle assembleDebug
-      - name: Publish APK as a release you can download directly
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+      - name: Publish APK as a release the app can update from
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: MeshChat build ${{ github.run_number }}
+          make_latest: true
           files: app/build/outputs/apk/debug/app-debug.apk
