@@ -13,7 +13,10 @@ public final class Packet {
     public final byte[] payload;
 
     public Packet(byte[] id, int ttl, byte[] recipient, byte[] payload) {
-        this.id = id; this.ttl = ttl; this.recipient = recipient; this.payload = payload;
+        this.id = id; this.ttl = ttl; this.payload = payload;
+        // null (or a wrong-sized) recipient means "everyone nearby". Normalising here means a
+        // broadcast can never crash the sender or be mistaken for a private message.
+        this.recipient = (recipient == null || recipient.length != RCPT_LEN) ? BROADCAST.clone() : recipient;
     }
 
     public String idHex() {

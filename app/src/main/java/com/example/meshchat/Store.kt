@@ -24,6 +24,7 @@ class Msg(
     val replyToText: String = "",
     val reactions: String = "",
     val status: String = "",
+    val hops: Int = -1,
 )
 
 /** A private message waiting for a link or for the peer to come near again. */
@@ -47,12 +48,14 @@ class ConvPrefs(
     val muted: Boolean = false,
     val archived: Boolean = false,
     val verified: Boolean = false,
+    val typing: Boolean = false,
+    val typingLive: Boolean = false,
 )
 
 /** Saves chat history, reactions, replies, contacts, per-conversation flags and the retry outbox. */
-class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 4) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 5) {
     private val cols =
-        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status"
+        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status, hops"
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -61,14 +64,15 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 "conv TEXT, mine INTEGER, ts INTEGER, text TEXT, priv INTEGER, " +
                 "mid TEXT, delivered INTEGER DEFAULT 0, author TEXT, afp TEXT, " +
                 "reply_to_id TEXT DEFAULT '', reply_to_author TEXT DEFAULT '', reply_to_text TEXT DEFAULT '', " +
-                "reactions TEXT DEFAULT '', read INTEGER DEFAULT 1, status TEXT DEFAULT '')"
+                "reactions TEXT DEFAULT '', read INTEGER DEFAULT 1, status TEXT DEFAULT '', hops INTEGER DEFAULT -1)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_conv ON msgs(conv)")
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_mid ON msgs(mid)")
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS peers(fp TEXT PRIMARY KEY, pub BLOB, name TEXT, avatar BLOB, " +
                 "seen INTEGER, saved INTEGER DEFAULT 0, pin INTEGER DEFAULT 0, mute INTEGER DEFAULT 0, " +
-                "archived INTEGER DEFAULT 0, verified INTEGER DEFAULT 0)"
+                "archived INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, " +
+                "typing INTEGER DEFAULT 0, typing_live INTEGER DEFAULT 0)"
         )
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS outbox(" +
@@ -106,6 +110,15 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 try { db.execSQL(ddl) } catch (_: Exception) {}
             }
         }
+        if (oldVersion < 5) {
+            for (ddl in listOf(
+                "ALTER TABLE msgs ADD COLUMN hops INTEGER DEFAULT -1",
+                "ALTER TABLE peers ADD COLUMN typing INTEGER DEFAULT 0",
+                "ALTER TABLE peers ADD COLUMN typing_live INTEGER DEFAULT 0",
+            )) {
+                try { db.execSQL(ddl) } catch (_: Exception) {}
+            }
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -130,6 +143,7 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 replyToText = if (c.isNull(12)) "" else (c.getString(12) ?: ""),
                 reactions = if (c.isNull(13)) "" else (c.getString(13) ?: ""),
                 status = if (c.isNull(14)) "" else (c.getString(14) ?: ""),
+                hops = if (c.isNull(15)) -1 else c.getInt(15),
             )
         } catch (_: Exception) {
             null
@@ -150,6 +164,7 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         replyToAuthor: String = "",
         replyToText: String = "",
         status: String = "",
+        hops: Int = -1,
     ): Long {
         return try {
             val v = ContentValues().apply {
@@ -167,6 +182,7 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 put("reactions", "")
                 put("read", if (read) 1 else 0)
                 put("status", status)
+                put("hops", hops)
             }
             writableDatabase.insert("msgs", null, v)
         } catch (_: Exception) {
@@ -294,6 +310,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
     fun setMuted(fp: String, v: Boolean) = setPeerFlag(fp, "mute", if (v) 1 else 0)
     fun setArchived(fp: String, v: Boolean) = setPeerFlag(fp, "archived", if (v) 1 else 0)
     fun setVerified(fp: String, v: Boolean) = setPeerFlag(fp, "verified", if (v) 1 else 0)
+    fun setTyping(fp: String, v: Boolean) = setPeerFlag(fp, "typing", if (v) 1 else 0)
+    fun setTypingLive(fp: String, v: Boolean) = setPeerFlag(fp, "typing_live", if (v) 1 else 0)
 
     private fun setPeerFlag(fp: String, col: String, value: Int) {
         try {
@@ -307,15 +325,18 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         }
     }
 
-    /** Reads saved/pin/mute/archived/verified for one peer in a single query. */
+    /** Reads per-peer flags in a single query. */
     fun convPrefs(fp: String): ConvPrefs {
         return try {
             readableDatabase.rawQuery(
-                "SELECT saved, pin, mute, archived, verified FROM peers WHERE fp=? LIMIT 1",
+                "SELECT saved, pin, mute, archived, verified, typing, typing_live FROM peers WHERE fp=? LIMIT 1",
                 arrayOf(fp),
             ).use { c ->
                 if (!c.moveToFirst()) return ConvPrefs()
-                ConvPrefs(c.getInt(0) == 1, c.getInt(1) == 1, c.getInt(2) == 1, c.getInt(3) == 1, c.getInt(4) == 1)
+                ConvPrefs(
+                    c.getInt(0) == 1, c.getInt(1) == 1, c.getInt(2) == 1, c.getInt(3) == 1,
+                    c.getInt(4) == 1, c.getInt(5) == 1, c.getInt(6) == 1,
+                )
             }
         } catch (_: Exception) {
             ConvPrefs()
@@ -352,6 +373,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 put("mute", if (flags.muted) 1 else 0)
                 put("archived", if (flags.archived) 1 else 0)
                 put("verified", if (flags.verified) 1 else 0)
+                put("typing", if (flags.typing) 1 else 0)
+                put("typing_live", if (flags.typingLive) 1 else 0)
             }
             writableDatabase.insertWithOnConflict("peers", null, v, SQLiteDatabase.CONFLICT_REPLACE)
         } catch (_: Exception) {

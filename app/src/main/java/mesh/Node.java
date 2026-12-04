@@ -52,6 +52,17 @@ public final class Node {
         for (String n : neighbors) transmit(n, p);
     }
 
+    /**
+     * One-hop signal (typing, presence). Never stored, never forwarded, so it cannot be replayed to a
+     * peer that reconnects later. Only direct neighbours see it.
+     */
+    public void sendEphemeral(byte[] recipient, byte[] payload) {
+        byte[] id = new byte[Packet.ID_LEN]; rnd.nextBytes(id);
+        Packet p = new Packet(id, 1, recipient, payload);
+        seen.add(p.idHex());
+        for (String n : neighbors) transmit(n, p);
+    }
+
     public void neighborUp(String peer) { neighborUp(peer, defaultFrame); }
 
     /** frameSize = largest single BLE write this link allows (negotiated MTU minus 3). */

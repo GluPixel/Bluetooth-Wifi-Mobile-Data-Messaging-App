@@ -45,6 +45,11 @@ object MeshRuntime {
     private var messenger: Messenger? = null
     private var cached: List<Messenger.Peer> = emptyList()
     private val savedFps: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+    // Ephemeral typing state: fp -> (preview, at). Never written to the database.
+    private val typingState = HashMap<String, Pair<String, Long>>()
+    private val typingSent = HashMap<String, Long>()
+    private val typingIdle = 3_500L
+    private val typingClear = Runnable { try { ui?.invoke() } catch (_: Throwable) { } }
 
     @Volatile var ui: (() -> Unit)? = null
     @Volatile var openConv: String? = null
@@ -57,15 +62,23 @@ object MeshRuntime {
     @Volatile var avatar: ByteArray? = null
         private set
 
+    // These run on the main thread, where an uncaught exception closes the app. Each one is guarded
+    // and always re-posts itself, so one bad announce can never take MeshChat down.
     private val announcer = object : Runnable {
-        override fun run() { messenger?.announce(); handler.postDelayed(this, 60_000) }
+        override fun run() {
+            try { messenger?.announce() } catch (t: Throwable) { addDiag("announce failed: ${t.javaClass.simpleName}") }
+            handler.postDelayed(this, 60_000)
+        }
     }
     private val avatarAnnouncer = object : Runnable {
-        override fun run() { messenger?.announceAvatar(); handler.postDelayed(this, 600_000) }
+        override fun run() {
+            try { messenger?.announceAvatar() } catch (t: Throwable) { addDiag("avatar announce failed: ${t.javaClass.simpleName}") }
+            handler.postDelayed(this, 600_000)
+        }
     }
     private val outboxLoop = object : Runnable {
         override fun run() {
-            try { flushOutbox() } catch (_: Exception) {}
+            try { flushOutbox() } catch (t: Throwable) { addDiag("outbox retry failed: ${t.javaClass.simpleName}") }
             handler.postDelayed(this, 5_000)
         }
     }
@@ -74,6 +87,7 @@ object MeshRuntime {
     fun init(ctx: Context) {
         if (inited) return
         appCtx = ctx.applicationContext
+        CrashLog.install(appCtx)
         prefs = appCtx.getSharedPreferences("mesh", Context.MODE_PRIVATE)
         store = Store(appCtx)
         val id = loadOrCreate()
@@ -96,7 +110,8 @@ object MeshRuntime {
     fun diag(): String {
         val head = ble?.diag() ?: "mesh is off"
         val lines = synchronized(diagLines) { diagLines.takeLast(14).joinToString("\n") }
-        return head + "\n" + lines
+        val crash = CrashLog.last
+        return head + "\n" + lines + (if (crash.isEmpty()) "" else "\n\nlast crash:\n$crash")
     }
 
     fun fingerprint(): String = identity?.fingerprint() ?: ""
@@ -111,6 +126,55 @@ object MeshRuntime {
     fun isMuted(fp: String): Boolean = if (inited) store.convPrefs(fp).muted else false
     fun isArchived(fp: String): Boolean = if (inited) store.convPrefs(fp).archived else false
     fun isVerified(fp: String): Boolean = if (inited) store.convPrefs(fp).verified else false
+    fun isTypingEnabled(fp: String): Boolean = if (inited) store.convPrefs(fp).typing else false
+    fun isTypingLive(fp: String): Boolean = if (inited) store.convPrefs(fp).typingLive else false
+
+    /** null = nobody is typing; "" = typing but masked; otherwise the live preview. */
+    fun typingFor(fp: String): String? = synchronized(typingState) {
+        val t = typingState[fp] ?: return null
+        if (System.currentTimeMillis() - t.second > typingIdle) { typingState.remove(fp); return null }
+        t.first
+    }
+
+    /**
+     * Called as the user types. Sends at most one ephemeral signal every 1.5 s, and only when the
+     * peer opted in. Live text is included only if they also opted into live typing.
+     */
+    fun noteTyping(fp: String, text: String) {
+        if (!inited || !running || fp == "public") return
+        val flags = store.convPrefs(fp)
+        if (!flags.typing) return
+        if (text.isEmpty()) { stopTyping(fp); return }
+        val now = System.currentTimeMillis()
+        if (now - (typingSent[fp] ?: 0L) < 1_500L) return
+        typingSent[fp] = now
+        val p = peer(fp) ?: return
+        val preview = if (flags.typingLive) text.take(80) else ""
+        messenger?.sendTyping(p, true, preview)
+    }
+
+    fun stopTyping(fp: String) {
+        typingSent.remove(fp)
+        if (!inited || !running) return
+        val p = peer(fp) ?: return
+        messenger?.sendTyping(p, false, "")
+    }
+
+    @Synchronized
+    fun setTypingEnabled(fp: String, v: Boolean) {
+        if (!inited) return
+        store.setTyping(fp, v)
+        if (!v) { store.setTypingLive(fp, false); typingSent.remove(fp) }
+        ui?.invoke()
+    }
+
+    @Synchronized
+    fun setTypingLive(fp: String, v: Boolean) {
+        if (!inited) return
+        store.setTypingLive(fp, v)
+        if (v) store.setTyping(fp, true)
+        ui?.invoke()
+    }
 
     @Synchronized
     fun setPinned(fp: String, v: Boolean) { if (inited) { store.setPinned(fp, v); ui?.invoke() } }
@@ -210,7 +274,12 @@ object MeshRuntime {
             } else {
                 (if (last.mine) "You: " else "") + last.text
             }
-            val preview = if (queued > 0) "$basePreview · $queued queued" else basePreview
+            val typingTxt = typingFor(p.fingerprint)
+            val preview = when {
+                typingTxt != null -> if (typingTxt.isEmpty()) "typing…" else "typing: $typingTxt"
+                queued > 0 -> "$basePreview · $queued queued"
+                else -> basePreview
+            }
             Convo(
                 p.fingerprint, p.name, p, preview, last?.ts ?: 0L,
                 store.unread(p.fingerprint), isSavedPeer,
@@ -232,16 +301,27 @@ object MeshRuntime {
         init(ctx)
         if (running) return
         val id = identity ?: return
-        val b = BleMesh(
-            appCtx, id.hash,
-            onMessage = { p -> messenger?.onPacket(p) },
-            onStatus = { s -> addDiag(s); ui?.invoke() },
-            onLinkUp = { messenger?.announce(); messenger?.announceAvatar() },
-            onLinks = { n -> links = n; ui?.invoke() },
-        )
+        val b = try {
+            BleMesh(
+                appCtx, id.hash,
+                onMessage = { p -> messenger?.onPacket(p) },
+                onStatus = { s -> addDiag(s); ui?.invoke() },
+                onLinkUp = { messenger?.announce(); messenger?.announceAvatar() },
+                onLinks = { n -> links = n; ui?.invoke() },
+            )
+        } catch (t: Throwable) {
+            addDiag("Bluetooth is not available: ${t.javaClass.simpleName}")
+            return
+        }
         val m = Messenger(
             id, name, avatar,
-            Messenger.Sender { r, pl -> b.send(r, pl) },
+            object : Messenger.Sender {
+                // recipient is null for broadcasts (announces, public room, public reactions). Forcing it
+                // non-null here is what closed the app 3 seconds after start: it must stay null all the
+                // way to Packet, which turns it into "everyone nearby".
+                override fun send(recipient: ByteArray?, payload: ByteArray?) { b.send(recipient, payload) }
+                override fun sendEphemeral(recipient: ByteArray?, payload: ByteArray?) { b.sendEphemeral(recipient, payload) }
+            },
             object : Messenger.Listener {
                 override fun onPeersChanged() {
                     messenger?.peers()?.forEach { store.savePeer(it) }
@@ -263,10 +343,13 @@ object MeshRuntime {
                 ) {
                     val conv = if (isPrivate) from.fingerprint else "public"
                     val visible = ui != null && openConv == conv
+                    synchronized(typingState) { typingState.remove(from.fingerprint) }
                     store.savePeer(from)
+                    val hops = msgId?.let { messenger?.hopsFor(it) } ?: -1
                     store.addMsg(
                         conv, false, System.currentTimeMillis(), text, isPrivate, msgId,
                         from.name, from.fingerprint, visible, replyToId, replyToAuthor, replyToText,
+                        hops = hops,
                     )
                     if (ui == null && !store.convPrefs(conv).muted) {
                         notifyMsg(conv, if (isPrivate) from.name else "Public room", if (isPrivate) text else "${from.name}: $text")
@@ -278,6 +361,16 @@ object MeshRuntime {
                     store.savePeer(from)
                     store.toggleReaction(targetMsgId, -1L, emoji, from.fingerprint)
                     ui?.invoke()
+                }
+
+                override fun onTyping(from: Messenger.Peer, typing: Boolean, preview: String) {
+                    synchronized(typingState) {
+                        if (typing) typingState[from.fingerprint] = preview to System.currentTimeMillis()
+                        else typingState.remove(from.fingerprint)
+                    }
+                    ui?.invoke()
+                    handler.removeCallbacks(typingClear)
+                    handler.postDelayed(typingClear, typingIdle + 200L)
                 }
 
                 override fun onDelivered(msgId: String) {
@@ -307,6 +400,8 @@ object MeshRuntime {
         messenger = null
         running = false
         links = 0
+        synchronized(typingState) { typingState.clear() }
+        typingSent.clear()
         ui?.invoke()
     }
 
@@ -329,7 +424,7 @@ object MeshRuntime {
         val m = messenger
         val p = m?.peers()?.firstOrNull { it.fingerprint == fp }
         val id = if (m != null && p != null) m.sendPrivateReply(p, text, rId, rAuth, rTxt) else null
-        val status = if (id == null) "sending" else if (links > 0) "relayed" else "sending"
+        val status = if (id == null) "sending" else "sent"
         val row = store.addMsg(
             fp, true, System.currentTimeMillis(), text, true, id, name, fingerprint(), true, rId, rAuth, rTxt, status,
         )
@@ -363,7 +458,7 @@ object MeshRuntime {
             } else {
                 if (item.msgRow > 0) {
                     store.setMid(item.msgRow, mid)
-                    store.setStatus(item.msgRow, if (links > 0) "relayed" else "sending")
+                    store.setStatus(item.msgRow, "sent")
                 }
                 store.outboxDone(item.id)
             }

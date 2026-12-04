@@ -15,21 +15,51 @@ class MeshService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Nothing in here may throw: a crashing foreground service takes the whole app down with it.
+        val n = try {
+            buildNotification()
+        } catch (t: Throwable) {
+            CrashLog.record("service notification", t)
+            null
+        }
+        if (n != null) {
+            var started = false
+            if (Build.VERSION.SDK_INT >= 29) {
+                started = try {
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                    true
+                } catch (t: Throwable) {
+                    CrashLog.record("foreground service type", t)
+                    false
+                }
+            }
+            if (!started) {
+                try { startForeground(1, n) } catch (t: Throwable) { CrashLog.record("foreground service", t) }
+            }
+        }
+        try {
+            MeshRuntime.start(this)
+        } catch (t: Throwable) {
+            CrashLog.record("service start", t)
+        }
+        return START_STICKY
+    }
+
+    private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("mesh", "MeshChat running", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(this, "mesh")
+        return Notification.Builder(this, "mesh")
             .setContentTitle("MeshChat is running")
             .setContentText("Relaying messages over Bluetooth")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(open)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        else startForeground(1, n)
-        MeshRuntime.start(this)
-        return START_STICKY
     }
 
-    override fun onDestroy() { MeshRuntime.stop(); super.onDestroy() }
+    override fun onDestroy() {
+        try { MeshRuntime.stop() } catch (t: Throwable) { CrashLog.record("service stop", t) }
+        super.onDestroy()
+    }
 }

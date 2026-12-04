@@ -24,6 +24,7 @@ as a release tagged `build-<run_number>`. The app checks that release for in-app
 | Runtime orchestration | `MeshRuntime.kt`, `MeshService.kt` |
 | UI (programmatic) | `MainActivity.kt`, `Ui.kt` |
 | Key protection / verification | `KeyVault.kt`, `SafetyNumber.kt` |
+| Crash reporting | `CrashLog.kt` |
 | Updater | `Updater.kt` |
 
 ## Security model (this build)

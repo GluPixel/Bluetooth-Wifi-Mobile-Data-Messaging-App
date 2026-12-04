@@ -36,6 +36,11 @@ public final class Messenger {
 
     public interface Sender {
         void send(byte[] recipient, byte[] payload);
+
+        /** Typing/presence: one hop, never stored. Falls back to a normal send if unsupported. */
+        default void sendEphemeral(byte[] recipient, byte[] payload) {
+            send(recipient, payload);
+        }
     }
 
     public interface Listener {
@@ -49,6 +54,9 @@ public final class Messenger {
         }
 
         default void onReaction(Peer from, String targetMsgId, String emoji, boolean isPrivate) {}
+
+        /** Ephemeral typing signal. preview is empty when the sender is in masked mode. */
+        default void onTyping(Peer from, boolean typing, String preview) {}
     }
 
     private static final byte T_ANNOUNCE = 1;
@@ -61,6 +69,7 @@ public final class Messenger {
     private static final byte KIND_TEXT = 1;
     private static final byte KIND_REPLY = 2;
     private static final byte KIND_REACTION = 3;
+    private static final byte KIND_TYPING = 4;
 
     private static final int RCPT_LEN = Packet.RCPT_LEN;
     private static final int MAX_BODY = 900;
@@ -75,6 +84,14 @@ public final class Messenger {
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Map<String, Peer> peers = new LinkedHashMap<>();
+    // Relay count per delivered message, so the UI can say "direct" or "N relays" (never a read state).
+    private final Map<String, Integer> hops = new LinkedHashMap<String, Integer>(512, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+            return size() > 512;
+        }
+    };
+    private int lastTtl = Node.DEFAULT_TTL;
     private final Map<String, Long> seenIds = new LinkedHashMap<>(MAX_SEEN, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
@@ -227,6 +244,44 @@ public final class Messenger {
         }
     }
 
+    /**
+     * Ephemeral typing signal. Sent one hop and never stored, so it is not replayed to a peer that
+     * reconnects later. preview must be empty unless the sender opted into live typing text.
+     */
+    public synchronized boolean sendTyping(Peer to, boolean typing, String preview) {
+        if (to == null || to.pub == null) return false;
+        byte[] midBytes = new byte[8];
+        rng.nextBytes(midBytes);
+        byte[] pb = (preview == null ? "" : preview).getBytes(StandardCharsets.UTF_8);
+        if (pb.length > 80) pb = Arrays.copyOf(pb, 80);
+        ByteBuffer inner = ByteBuffer.allocate(8 + 1 + 1 + 2 + pb.length);
+        inner.put(midBytes);
+        inner.put(KIND_TYPING);
+        inner.put((byte) (typing ? 1 : 0));
+        inner.putShort((short) pb.length);
+        inner.put(pb);
+        try {
+            byte[] sealed = Crypto.seal(id.priv, id.pub, to.pub, inner.array());
+            byte[] toHash = Crypto.hash4(to.pub);
+            ByteBuffer out = ByteBuffer.allocate(1 + RCPT_LEN + 2 + sealed.length);
+            out.put(T_PRIVATE);
+            out.put(toHash);
+            out.putShort((short) sealed.length);
+            out.put(sealed);
+            sender.sendEphemeral(toHash, out.array());
+            return true;
+        } catch (GeneralSecurityException e) {
+            return false;
+        }
+    }
+
+    /** Relay count for a delivered message: 0 = direct, 1+ = relays. -1 when unknown. */
+    public synchronized int hopsFor(String msgId) {
+        if (msgId == null) return -1;
+        Integer h = hops.get(msgId);
+        return h == null ? -1 : h;
+    }
+
     public synchronized void sendReaction(Peer toOrNull, String targetMsgId, String emoji) {
         if (targetMsgId == null || targetMsgId.isBlank() || emoji == null || emoji.isBlank()) return;
         byte[] eb = emoji.trim().getBytes(StandardCharsets.UTF_8);
@@ -282,6 +337,7 @@ public final class Messenger {
 
     public synchronized void onPacket(Packet p) {
         if (p == null || p.payload == null || p.payload.length < 2) return;
+        lastTtl = p.ttl;
         byte type = p.payload[0];
         if (type == T_ANNOUNCE) {
             handleSigned(p.payload, T_ANNOUNCE);
@@ -296,6 +352,11 @@ public final class Messenger {
         } else if (type == T_DELIVERED) {
             handleDelivered(p.payload);
         }
+    }
+
+    private int relayCount() {
+        int n = Node.DEFAULT_TTL - lastTtl;
+        return n < 0 ? 0 : n;
     }
 
     private void handleSigned(byte[] raw, byte expectedType) {
@@ -347,6 +408,7 @@ public final class Messenger {
             }
         } else if (type == T_PUBLIC) {
             DecodedChat dc = decodePublicBody(body);
+            if (dc != null) hops.put(dc.msgId, relayCount());
             if (dc != null && listener != null) {
                 if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
                     listener.onReply(peer, dc.text, false, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);
@@ -393,6 +455,17 @@ public final class Messenger {
         byte kind = plain[8];
         Peer senderPeer = touchPeer(opened.senderPub, null, null, System.currentTimeMillis());
 
+        if (kind == KIND_TYPING) {
+            if (plain.length >= 12) {
+                boolean on = plain[9] == 1;
+                int pLen = ((plain[10] & 0xFF) << 8) | (plain[11] & 0xFF);
+                String preview = plain.length >= 12 + pLen
+                        ? new String(plain, 12, pLen, StandardCharsets.UTF_8) : "";
+                if (listener != null) listener.onTyping(senderPeer, on, preview);
+            }
+            return; // ephemeral: no delivered ack, no storage
+        }
+
         if (kind == KIND_REACTION) {
             if (plain.length >= 11) {
                 int mLen = plain[9] & 0xFF;
@@ -409,6 +482,7 @@ public final class Messenger {
         }
 
         DecodedChat dc = decodeInnerTail(msgId, kind, Arrays.copyOfRange(plain, 9, plain.length));
+        if (dc != null) hops.put(dc.msgId, relayCount());
         if (dc != null && listener != null) {
             if (!dc.replyToText.isEmpty() || !dc.replyToId.isEmpty()) {
                 listener.onReply(senderPeer, dc.text, true, dc.msgId, dc.replyToId, dc.replyToAuthor, dc.replyToText);

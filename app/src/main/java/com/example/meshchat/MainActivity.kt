@@ -38,7 +38,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            try { screen?.refresh() } catch (_: Exception) {}
+            try { screen?.refresh() } catch (_: Throwable) {}
             handler.postDelayed(this, 20_000)
         }
     }
@@ -48,7 +48,17 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pal = try { Ui.pal(this) } catch (_: Exception) {
+        CrashLog.install(this)
+        try {
+            setup()
+        } catch (t: Throwable) {
+            showFatal(t)
+        }
+    }
+
+    /** Builds the first screen. A failure here shows an error screen instead of closing the app. */
+    private fun setup() {
+        pal = try { Ui.pal(this) } catch (_: Throwable) {
             Pal(
                 bg = 0xFF0E131A.toInt(), bar = 0xFF141B24.toInt(), surface = 0xFF1A2330.toInt(),
                 surfaceHigh = 0xFF222D3D.toInt(), field = 0xFF243040.toInt(), text = 0xFFF2F6FA.toInt(),
@@ -65,22 +75,50 @@ class MainActivity : Activity() {
 
         try {
             MeshRuntime.init(this)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             Toast.makeText(this, "Resetting local profile data…", Toast.LENGTH_SHORT).show()
             try {
                 getSharedPreferences("mesh", Context.MODE_PRIVATE).edit().clear().apply()
                 deleteDatabase("mesh.db")
                 MeshRuntime.init(this)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
 
         try {
-            Updater.check(this) { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
-        } catch (_: Exception) {}
+            Updater.check(this) { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
+        } catch (_: Throwable) {}
 
         push { HomeScreen() }
         handleIntent(intent)
         if (hasBluetoothPermissions()) startMesh() else requestPermissions(needed(), 1)
+        showLastCrash()
+    }
+
+    private fun showFatal(t: Throwable) {
+        CrashLog.record("startup", t)
+        val detail = "${t.javaClass.name}: ${t.message}\n" + t.stackTrace.take(6).joinToString("\n") { "  at $it" }
+        try {
+            setContentView(TextView(this).apply {
+                setBackgroundColor(Color.WHITE)
+                setTextColor(0xFF0F172A.toInt())
+                setPadding(dp(24), dp(48), dp(24), dp(24))
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                text = "MeshChat could not start.\n\n$detail"
+            })
+        } catch (_: Throwable) { }
+    }
+
+    private fun showLastCrash() {
+        val text = CrashLog.takePending()
+        if (text.isEmpty()) return
+        try {
+            AlertDialog.Builder(this)
+                .setTitle("MeshChat closed unexpectedly last time")
+                .setMessage(text.lines().take(8).joinToString("\n") + "\n\nThe full details are in Profile > Connection log.")
+                .setPositiveButton("OK", null)
+                .show()
+        } catch (_: Throwable) { }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -99,8 +137,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        MeshRuntime.ui = { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
-        try { screen?.refresh() } catch (_: Exception) {}
+        MeshRuntime.ui = { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
+        try { screen?.refresh() } catch (_: Throwable) {}
         handler.postDelayed(ticker, 20_000)
     }
 
@@ -124,7 +162,7 @@ class MainActivity : Activity() {
             val bytes = Ui.avatarFromUri(this, uri)
             if (bytes != null) MeshRuntime.setProfile(MeshRuntime.name, bytes)
             else Toast.makeText(this, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
-            try { screen?.refresh() } catch (_: Exception) {}
+            try { screen?.refresh() } catch (_: Throwable) {}
         }
     }
 
@@ -142,7 +180,7 @@ class MainActivity : Activity() {
     private fun show(s: Screen) {
         screen = s
         setContentView(s.root)
-        try { s.refresh() } catch (_: Exception) {}
+        try { s.refresh() } catch (_: Throwable) {}
     }
 
     private fun dp(v: Int) = Ui.dp(this, v)
@@ -244,10 +282,10 @@ class MainActivity : Activity() {
             } else {
                 startService(Intent(this, MeshService::class.java))
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             try {
                 MeshRuntime.start(this)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 Toast.makeText(this, "Couldn't start mesh service right now", Toast.LENGTH_SHORT).show()
             }
         }
@@ -304,7 +342,7 @@ class MainActivity : Activity() {
         )
         private var items: List<MeshRuntime.Convo> = emptyList()
         private val banner: TextView = button("", true) {
-            Updater.install(ctx) { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
+            Updater.install(ctx) { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
         }
 
         private val listAdapter = object : BaseAdapter() {
@@ -429,7 +467,7 @@ class MainActivity : Activity() {
 
         private fun applyFilter() {
             val now = System.currentTimeMillis()
-            val all = try { MeshRuntime.conversations() } catch (_: Exception) { emptyList() }
+            val all = try { MeshRuntime.conversations() } catch (_: Throwable) { emptyList() }
             items = all.filter { c ->
                 val isNearby = c.peer != null && (now - c.peer.lastSeen < 180_000)
                 val matchesChip = when (filterMode) {
@@ -522,7 +560,7 @@ class MainActivity : Activity() {
             val queued = MeshRuntime.queuedCount()
             if (queued > 0) statusTv.text = statusTv.text.toString() + " · $queued queued"
             applyFilter()
-            val upd = try { Updater.available(ctx) } catch (_: Exception) { false }
+            val upd = try { Updater.available(ctx) } catch (_: Throwable) { false }
             banner.visibility = if (upd) View.VISIBLE else View.GONE
             if (upd) banner.text = if (Updater.busy) Updater.status else "⬆  New version available (build ${Updater.latestBuild}). Tap to update"
         }
@@ -541,6 +579,13 @@ class MainActivity : Activity() {
         private val replyBar = LinearLayout(ctx)
         private val replyLabelTv = label("", 12f, pal.sub)
         private val input = EditText(ctx)
+        private val typingTv = label("", 12f, pal.accent).apply {
+            setPadding(dp(18), dp(4), dp(18), dp(2))
+            setBackgroundColor(pal.bar)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
 
         private val listAdapter = object : BaseAdapter() {
             override fun getCount() = msgs.size
@@ -601,6 +646,15 @@ class MainActivity : Activity() {
             input.filters = arrayOf(InputFilter.LengthFilter(800))
             input.background = Ui.round(pal.field, dp(24).toFloat())
             input.setPadding(dp(18), dp(11), dp(18), dp(11))
+            if (!isPublic) {
+                input.addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        MeshRuntime.noteTyping(conv, s?.toString() ?: "")
+                    }
+                })
+            }
 
             val sendBtn = label("➤", 20f, Color.WHITE, true).apply {
                 gravity = Gravity.CENTER
@@ -621,6 +675,7 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bg)
                 addView(bar)
                 addView(list, lp(MATCH, 0, 1f))
+                addView(typingTv, lp(MATCH, WRAP))
                 addView(replyBar)
                 addView(inputRow)
             }
@@ -755,13 +810,19 @@ class MainActivity : Activity() {
 
             val showMeta = !sameNext || m.reactions.isNotEmpty()
             if (showMeta) {
+                // Single tick = handed to the mesh; double tick = the peer confirmed arrival.
+                // Store-and-forward has no read state, so there is deliberately no read receipt.
                 val ticks = if (m.mine && m.priv) when {
                     m.delivered || m.status == "delivered" -> "  ✓✓"
-                    m.status == "relayed" -> "  ✓"
+                    m.status == "sent" || m.status == "relayed" -> "  ✓"
                     else -> "  ◌"
                 } else ""
+                val hopText = if (!m.mine && m.hops >= 0) {
+                    if (m.hops == 0) "  · direct"
+                    else if (m.hops == 1) "  · 1 relay" else "  · ${m.hops} relays"
+                } else ""
                 col.addView(
-                    label(Ui.timeText(m.ts) + ticks, 11f, if (m.mine) 0xCCFFFFFF.toInt() else pal.sub).apply {
+                    label(Ui.timeText(m.ts) + ticks + hopText, 11f, if (m.mine) 0xCCFFFFFF.toInt() else pal.sub).apply {
                         gravity = Gravity.END
                     },
                     lp(WRAP, WRAP, 0f, 0, dp(2), 0, 0).apply { gravity = Gravity.END },
@@ -812,6 +873,7 @@ class MainActivity : Activity() {
             val target = replyTarget
             val ok = if (isPublic) MeshRuntime.sendPublic(t, target) else MeshRuntime.sendPrivate(conv, t, target)
             if (ok) {
+                if (!isPublic) MeshRuntime.stopTyping(conv)
                 input.setText("")
                 setReplyTarget(null)
             } else {
@@ -828,7 +890,15 @@ class MainActivity : Activity() {
                 av.special("#", pal.accent)
                 titleTv.text = "Public room"
                 subTv.text = "Everyone nearby can read this"
+                typingTv.visibility = View.GONE
             } else {
+                val t = MeshRuntime.typingFor(conv)
+                if (t != null) {
+                    typingTv.text = if (t.isEmpty()) "typing…" else "typing: $t"
+                    typingTv.visibility = View.VISIBLE
+                } else {
+                    typingTv.visibility = View.GONE
+                }
                 val p = MeshRuntime.peer(conv)
                 av.set(p?.name ?: "?", conv, p?.avatar)
                 titleTv.text = p?.name ?: "Unknown"
@@ -861,6 +931,8 @@ class MainActivity : Activity() {
         )
         private val verifyBtn: TextView = button("", false) { toggleVerified() }
         private val saveBtn: TextView = button("", false) { toggleSaved() }
+        private val typingBtn: TextView = button("", false) { toggleTyping() }
+        private val typingLiveBtn: TextView = button("", false) { toggleTypingLive() }
 
         override val root: View = build()
 
@@ -881,7 +953,17 @@ class MainActivity : Activity() {
                 addView(safetyHint, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(10)))
                 addView(verifyBtn, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(12)))
                 addView(button("Send a message", true) { pop() }, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(12)))
-                addView(saveBtn, lp(MATCH, WRAP))
+                addView(saveBtn, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(10)))
+                addView(typingBtn, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(10)))
+                addView(typingLiveBtn, lp(MATCH, WRAP))
+                addView(
+                    label(
+                        "Typing indicators are off by default and are never saved. When on without live text, " +
+                            "the other phone only sees \"typing…\".",
+                        12f, pal.sub,
+                    ),
+                    lp(WRAP, WRAP, 0f, 0, 0, 0, dp(12)),
+                )
             }
             val scroll = ScrollView(ctx).apply { addView(body) }
             return LinearLayout(ctx).apply {
@@ -896,6 +978,24 @@ class MainActivity : Activity() {
             val nowSaved = !MeshRuntime.isSaved(fp)
             MeshRuntime.setSaved(fp, nowSaved)
             Toast.makeText(ctx, if (nowSaved) "Saved to contacts" else "Removed from saved contacts", Toast.LENGTH_SHORT).show()
+            refresh()
+        }
+
+        private fun toggleTyping() {
+            val now = !MeshRuntime.isTypingEnabled(fp)
+            MeshRuntime.setTypingEnabled(fp, now)
+            Toast.makeText(ctx, if (now) "Typing indicators on for this chat" else "Typing indicators off", Toast.LENGTH_SHORT).show()
+            refresh()
+        }
+
+        private fun toggleTypingLive() {
+            val now = !MeshRuntime.isTypingLive(fp)
+            MeshRuntime.setTypingLive(fp, now)
+            Toast.makeText(
+                ctx,
+                if (now) "Live typing text on (the other phone sees what you type)" else "Live typing off (masked)",
+                Toast.LENGTH_LONG,
+            ).show()
             refresh()
         }
 
@@ -929,6 +1029,8 @@ class MainActivity : Activity() {
             safetyTv.text = sn.ifEmpty { "Not available until this contact has been seen" }
             verifyBtn.text = if (MeshRuntime.isVerified(fp)) "Verified (tap to remove)" else "Mark as verified"
             saveBtn.text = if (MeshRuntime.isSaved(fp)) "Saved contact (tap to unsave)" else "Save contact"
+            typingBtn.text = if (MeshRuntime.isTypingEnabled(fp)) "Typing indicators: on (tap to turn off)" else "Typing indicators: off (tap to turn on)"
+            typingLiveBtn.text = if (MeshRuntime.isTypingLive(fp)) "Live typing text: on (tap to mask)" else "Live typing text: off (masked)"
         }
     }
 
@@ -1043,7 +1145,7 @@ class MainActivity : Activity() {
         }
 
         private fun onUpdateClick() {
-            val again = { runOnUiThread { try { screen?.refresh() } catch (_: Exception) {} } }
+            val again = { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
             if (Updater.available(ctx)) Updater.install(ctx, again) else Updater.check(ctx, again)
         }
 
