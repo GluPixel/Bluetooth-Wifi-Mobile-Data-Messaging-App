@@ -288,8 +288,10 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(9), dp(16), dp(9))
         }
         private val chipAll = TextView(ctx)
+        private val chipUnread = TextView(ctx)
         private val chipSaved = TextView(ctx)
         private val chipNearby = TextView(ctx)
+        private val chipArchived = TextView(ctx)
         private val addContactBtn = label("+ Add", 14f, pal.accent, true).apply {
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { showAddContactDialog() }
@@ -355,9 +357,16 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bar)
                 setPadding(dp(16), dp(2), dp(16), dp(12))
                 addView(chipAll, lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
+                addView(chipUnread, lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
                 addView(chipSaved, lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
-                addView(chipNearby, lp(WRAP, WRAP))
+                addView(chipNearby, lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
+                addView(chipArchived, lp(WRAP, WRAP))
             }
+            val filterScroll = HorizontalScrollView(ctx).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(filterBar)
+            }
+            filterScroll.setBackgroundColor(pal.bar)
 
             list.divider = null
             list.setSelector(android.R.color.transparent)
@@ -367,6 +376,10 @@ class MainActivity : Activity() {
                     val key = items[pos].key
                     push { ChatScreen(key) }
                 }
+            }
+            list.setOnItemLongClickListener { _, _, pos, _ ->
+                if (pos in items.indices) showConvoActions(items[pos])
+                true
             }
             empty.gravity = Gravity.CENTER
 
@@ -381,11 +394,37 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bg)
                 addView(header)
                 addView(searchWrap)
-                addView(filterBar)
+                addView(filterScroll)
                 addView(banner, lp(MATCH, WRAP, 0f, dp(14), dp(10), dp(14), dp(2)))
                 addView(empty, lp(MATCH, WRAP, 0f, dp(24), dp(18), dp(24), dp(8)))
                 addView(list, lp(MATCH, 0, 1f))
             }
+        }
+
+        private fun showConvoActions(c: MeshRuntime.Convo) {
+            if (c.peer == null) return
+            val fp = c.key
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(10), dp(20), dp(4))
+            }
+            var dialogRef: AlertDialog? = null
+            fun item(text: String, action: () -> Unit) {
+                box.addView(button(text, false) {
+                    action()
+                    dialogRef?.dismiss()
+                }, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(8)))
+            }
+            item(if (c.pinned) "Unpin" else "Pin to top") { MeshRuntime.setPinned(fp, !c.pinned) }
+            item(if (c.muted) "Unmute" else "Mute notifications") { MeshRuntime.setMuted(fp, !c.muted) }
+            item(if (c.archived) "Move out of archive" else "Archive") { MeshRuntime.setArchived(fp, !c.archived) }
+            item(if (c.saved) "Remove from contacts" else "Save contact") { MeshRuntime.setSaved(fp, !c.saved) }
+
+            dialogRef = AlertDialog.Builder(ctx)
+                .setTitle(c.title)
+                .setView(box)
+                .setNegativeButton("Close", null)
+                .show()
         }
 
         private fun applyFilter() {
@@ -394,9 +433,11 @@ class MainActivity : Activity() {
             items = all.filter { c ->
                 val isNearby = c.peer != null && (now - c.peer.lastSeen < 180_000)
                 val matchesChip = when (filterMode) {
-                    1 -> c.saved
-                    2 -> isNearby || c.key == "public"
-                    else -> true
+                    1 -> c.unread > 0 && !c.archived
+                    2 -> c.saved && !c.archived
+                    3 -> (isNearby || c.key == "public") && !c.archived
+                    4 -> c.archived
+                    else -> !c.archived
                 }
                 val matchesSearch = searchQuery.isEmpty() ||
                     c.title.lowercase().contains(searchQuery) ||
@@ -418,6 +459,9 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(label(c.title, 16f, pal.text, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
                 if (c.saved) addView(label(" ★", 12f, pal.accent))
+                if (c.pinned) addView(label(" ↑", 12f, pal.accent))
+                if (c.muted) addView(label(" mute", 10f, pal.sub))
+                if (c.verified) addView(label(" ✓", 11f, pal.ok))
                 if (nearby) addView(label(" ●", 10f, pal.ok))
             }
             val preview = label(c.preview, 14f, if (c.unread > 0) pal.text else pal.sub).apply {
@@ -462,8 +506,10 @@ class MainActivity : Activity() {
             MeshRuntime.openConv = null
             me.set(MeshRuntime.name, MeshRuntime.fingerprint(), MeshRuntime.avatar)
             styleChip(chipAll, "All", filterMode == 0) { filterMode = 0; refresh() }
-            styleChip(chipSaved, "Saved", filterMode == 1) { filterMode = 1; refresh() }
-            styleChip(chipNearby, "Nearby", filterMode == 2) { filterMode = 2; refresh() }
+            styleChip(chipUnread, "Unread", filterMode == 1) { filterMode = 1; refresh() }
+            styleChip(chipSaved, "Saved", filterMode == 2) { filterMode = 2; refresh() }
+            styleChip(chipNearby, "Nearby", filterMode == 3) { filterMode = 3; refresh() }
+            styleChip(chipArchived, "Archived", filterMode == 4) { filterMode = 4; refresh() }
 
             val now = System.currentTimeMillis()
             val reachable = MeshRuntime.peers().count { now - it.lastSeen < 180_000 }
@@ -473,6 +519,8 @@ class MainActivity : Activity() {
                 links == 0 -> { statusTv.text = "● Searching for nearby phones…"; statusTv.setTextColor(pal.warn) }
                 else -> { statusTv.text = "● $links links · $reachable nearby"; statusTv.setTextColor(pal.ok) }
             }
+            val queued = MeshRuntime.queuedCount()
+            if (queued > 0) statusTv.text = statusTv.text.toString() + " · $queued queued"
             applyFilter()
             val upd = try { Updater.available(ctx) } catch (_: Exception) { false }
             banner.visibility = if (upd) View.VISIBLE else View.GONE
@@ -707,7 +755,11 @@ class MainActivity : Activity() {
 
             val showMeta = !sameNext || m.reactions.isNotEmpty()
             if (showMeta) {
-                val ticks = if (m.mine && m.priv) (if (m.delivered) "  ✓✓" else "  ✓") else ""
+                val ticks = if (m.mine && m.priv) when {
+                    m.delivered || m.status == "delivered" -> "  ✓✓"
+                    m.status == "relayed" -> "  ✓"
+                    else -> "  ◌"
+                } else ""
                 col.addView(
                     label(Ui.timeText(m.ts) + ticks, 11f, if (m.mine) 0xCCFFFFFF.toInt() else pal.sub).apply {
                         gravity = Gravity.END
@@ -780,7 +832,10 @@ class MainActivity : Activity() {
                 val p = MeshRuntime.peer(conv)
                 av.set(p?.name ?: "?", conv, p?.avatar)
                 titleTv.text = p?.name ?: "Unknown"
-                subTv.text = presenceText(p)
+                var sub = presenceText(p)
+                if (MeshRuntime.isVerified(conv)) sub += " · safety number verified"
+                if (MeshRuntime.isMuted(conv)) sub += " · muted"
+                subTv.text = sub
             }
         }
     }
@@ -792,6 +847,19 @@ class MainActivity : Activity() {
         private val nameTv = label("", 24f, pal.text, true)
         private val seenTv = label("", 14f, pal.sub)
         private val fpTv = label("", 12f, pal.sub).apply { typeface = Typeface.MONOSPACE }
+        private val safetyLabel = label("Safety number", 12f, pal.sub, true)
+        private val safetyTv = label("", 12f, pal.text).apply {
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = Ui.round(pal.field, dp(12).toFloat())
+        }
+        private val safetyHint = label(
+            "Compare these digits with the other phone in person. If they match, tap verify. " +
+                "If they ever change, treat it as a different identity.",
+            12f, pal.sub,
+        )
+        private val verifyBtn: TextView = button("", false) { toggleVerified() }
         private val saveBtn: TextView = button("", false) { toggleSaved() }
 
         override val root: View = build()
@@ -808,14 +876,19 @@ class MainActivity : Activity() {
                 addView(nameTv, lp(WRAP, WRAP, 0f, 0, dp(16), 0, 0))
                 addView(seenTv, lp(WRAP, WRAP, 0f, 0, dp(4), 0, dp(8)))
                 addView(fpTv, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(24)))
+                addView(safetyLabel, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(6)))
+                addView(safetyTv, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(6)))
+                addView(safetyHint, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(10)))
+                addView(verifyBtn, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(12)))
                 addView(button("Send a message", true) { pop() }, lp(MATCH, WRAP, 0f, 0, 0, 0, dp(12)))
                 addView(saveBtn, lp(MATCH, WRAP))
             }
+            val scroll = ScrollView(ctx).apply { addView(body) }
             return LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(pal.bg)
                 addView(topBar("Contact"))
-                addView(body)
+                addView(scroll, lp(MATCH, 0, 1f))
             }
         }
 
@@ -826,12 +899,35 @@ class MainActivity : Activity() {
             refresh()
         }
 
+        private fun toggleVerified() {
+            val now = !MeshRuntime.isVerified(fp)
+            if (now) {
+                AlertDialog.Builder(ctx)
+                    .setTitle("Mark as verified?")
+                    .setMessage("Only do this if the safety number on both phones matches exactly.")
+                    .setPositiveButton("They match") { _, _ ->
+                        MeshRuntime.setVerified(fp, true)
+                        Toast.makeText(ctx, "Contact verified", Toast.LENGTH_SHORT).show()
+                        refresh()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            } else {
+                MeshRuntime.setVerified(fp, false)
+                Toast.makeText(ctx, "Verification removed", Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+        }
+
         override fun refresh() {
             val p = MeshRuntime.peer(fp)
             av.set(p?.name ?: "?", fp, p?.avatar)
             nameTv.text = p?.name ?: "Unknown"
             seenTv.text = presenceText(p)
             fpTv.text = "ID: ${p?.fingerprint ?: fp}"
+            val sn = MeshRuntime.safetyNumber(fp)
+            safetyTv.text = sn.ifEmpty { "Not available until this contact has been seen" }
+            verifyBtn.text = if (MeshRuntime.isVerified(fp)) "Verified (tap to remove)" else "Mark as verified"
             saveBtn.text = if (MeshRuntime.isSaved(fp)) "Saved contact (tap to unsave)" else "Save contact"
         }
     }

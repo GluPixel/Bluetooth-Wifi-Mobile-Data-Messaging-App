@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
+import android.os.Build
 import android.os.ParcelUuid
 import mesh.Node
 import mesh.Packet
@@ -34,10 +35,12 @@ class BleMesh(
         val CHAR: UUID = UUID.fromString("7d1c0a63-5f4e-4c3e-9a57-0b6f1c2e8d11")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val DEFAULT_FRAME = 20   // ATT default MTU (23) minus 3: the safe size before negotiation
-        const val WANT_MTU = 247
-        const val MAX_FRAME = 200
+        const val WANT_MTU = 517       // ATT maximum; phones commonly grant 247-517
+        const val MAX_FRAME = 509      // negotiated MTU minus 3
         const val MAX_LINKS = 6        // Android allows about 7 simultaneous BLE connections
         const val COMPANY = 0xFFFF     // manufacturer-data id we use to advertise our short id
+        const val SCAN_ON_MS = 3_000L   // scan 3s ...
+        const val SCAN_OFF_MS = 15_000L // ... then rest 15s, to save battery on a always-on service
     }
 
     private val io = Executors.newSingleThreadScheduledExecutor()
@@ -54,6 +57,7 @@ class BleMesh(
     private val waiting = HashSet<String>()
     private val framesOut = AtomicInteger()
     private val framesIn = AtomicInteger()
+    @Volatile private var scanGen = 0
 
     private val node = Node(
         myHash, DEFAULT_FRAME,
@@ -111,15 +115,32 @@ class BleMesh(
                 .addServiceUuid(ParcelUuid(SERVICE)).addManufacturerData(COMPANY, myHash).build(),
             advCb,
         )
-        a.bluetoothLeScanner?.startScan(
-            listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()),
-            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-            scanCb,
-        )
+        scanGen++
+        scanCycle(scanGen)
         onStatus("looking for nearby phones")
     }
 
+    /** 3s on / 15s off scan windows: fast enough to meet a walking phone, cheap enough for all-day. */
+    private fun scanCycle(gen: Int) {
+        if (gen != scanGen) return
+        val a = adapter ?: return
+        try {
+            a.bluetoothLeScanner?.startScan(
+                listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()),
+                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                scanCb,
+            )
+        } catch (_: Exception) {
+        }
+        io.schedule(Runnable {
+            if (gen != scanGen) return@Runnable
+            try { a.bluetoothLeScanner?.stopScan(scanCb) } catch (_: Exception) {}
+        }, SCAN_ON_MS, TimeUnit.MILLISECONDS)
+        io.schedule(Runnable { scanCycle(gen) }, SCAN_ON_MS + SCAN_OFF_MS, TimeUnit.MILLISECONDS)
+    }
+
     fun stop() {
+        scanGen++
         adapter?.bluetoothLeScanner?.stopScan(scanCb)
         adapter?.bluetoothLeAdvertiser?.stopAdvertising(advCb)
         io.execute {
@@ -184,9 +205,29 @@ class BleMesh(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                // Prefer the 2M PHY: roughly doubles throughput on phones that support it, 1M elsewhere.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        g.setPreferredPhy(
+                            BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_OPTION_NO_PREFERRED,
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
                 if (!g.requestMtu(WANT_MTU)) io.execute { startDiscovery(g) }
                 io.schedule(Runnable { startDiscovery(g) }, 3, TimeUnit.SECONDS) // don't wait forever for the MTU reply
             } else io.execute { dropClient(g) }
+        }
+        override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                val label = when {
+                    (txPhy and BluetoothDevice.PHY_LE_2M_MASK) != 0 -> "2M"
+                    else -> "1M"
+                }
+                io.execute { onStatus("radio set to $label phy") }
+            }
         }
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             io.execute {

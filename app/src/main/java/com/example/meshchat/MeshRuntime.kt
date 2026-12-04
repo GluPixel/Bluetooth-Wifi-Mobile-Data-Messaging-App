@@ -28,6 +28,11 @@ object MeshRuntime {
         val ts: Long,
         val unread: Int,
         val saved: Boolean = false,
+        val pinned: Boolean = false,
+        val muted: Boolean = false,
+        val archived: Boolean = false,
+        val verified: Boolean = false,
+        val queued: Int = 0,
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -57,6 +62,12 @@ object MeshRuntime {
     }
     private val avatarAnnouncer = object : Runnable {
         override fun run() { messenger?.announceAvatar(); handler.postDelayed(this, 600_000) }
+    }
+    private val outboxLoop = object : Runnable {
+        override fun run() {
+            try { flushOutbox() } catch (_: Exception) {}
+            handler.postDelayed(this, 5_000)
+        }
     }
 
     @Synchronized
@@ -95,6 +106,30 @@ object MeshRuntime {
     fun messages(conv: String): List<Msg> = store.messages(conv)
     fun markRead(conv: String) = store.markRead(conv)
     fun isSaved(fp: String): Boolean = savedFps.contains(fp)
+
+    fun isPinned(fp: String): Boolean = if (inited) store.convPrefs(fp).pinned else false
+    fun isMuted(fp: String): Boolean = if (inited) store.convPrefs(fp).muted else false
+    fun isArchived(fp: String): Boolean = if (inited) store.convPrefs(fp).archived else false
+    fun isVerified(fp: String): Boolean = if (inited) store.convPrefs(fp).verified else false
+
+    @Synchronized
+    fun setPinned(fp: String, v: Boolean) { if (inited) { store.setPinned(fp, v); ui?.invoke() } }
+    @Synchronized
+    fun setMuted(fp: String, v: Boolean) { if (inited) { store.setMuted(fp, v); ui?.invoke() } }
+    @Synchronized
+    fun setArchived(fp: String, v: Boolean) { if (inited) { store.setArchived(fp, v); ui?.invoke() } }
+    @Synchronized
+    fun setVerified(fp: String, v: Boolean) { if (inited) { store.setVerified(fp, v); ui?.invoke() } }
+
+    /** 60-digit safety number for comparing this phone with a contact in person. */
+    fun safetyNumber(fp: String): String {
+        if (!inited) return ""
+        val mine = identity?.pub ?: return ""
+        val their = peer(fp)?.pub ?: return ""
+        return try { SafetyNumber.between(mine, their) } catch (_: Exception) { "" }
+    }
+
+    fun queuedCount(): Int = if (inited) store.outboxTotal() else 0
 
     fun deleteMessage(rowId: Long) {
         if (!inited) return
@@ -167,15 +202,23 @@ object MeshRuntime {
             else (if (pub.mine) "You" else pub.author) + ": " + pub.text
         val rest = peers().map { p ->
             val last = store.lastMessage(p.fingerprint)
-            val isSavedPeer = savedFps.contains(p.fingerprint)
-            val preview = if (last == null) {
+            val flags = store.convPrefs(p.fingerprint)
+            val isSavedPeer = savedFps.contains(p.fingerprint) || flags.saved
+            val queued = store.outboxCount(p.fingerprint)
+            val basePreview = if (last == null) {
                 if (isSavedPeer) "Saved contact · Say hi 👋" else "Say hi 👋"
             } else {
                 (if (last.mine) "You: " else "") + last.text
             }
-            Convo(p.fingerprint, p.name, p, preview, last?.ts ?: 0L, store.unread(p.fingerprint), isSavedPeer)
+            val preview = if (queued > 0) "$basePreview · $queued queued" else basePreview
+            Convo(
+                p.fingerprint, p.name, p, preview, last?.ts ?: 0L,
+                store.unread(p.fingerprint), isSavedPeer,
+                flags.pinned, flags.muted, flags.archived, flags.verified, queued,
+            )
         }.sortedWith(
-            compareByDescending<Convo> { it.ts }
+            compareByDescending<Convo> { it.pinned }
+                .thenByDescending { it.ts }
                 .thenByDescending { it.saved }
                 .thenByDescending { it.peer?.lastSeen ?: 0L },
         )
@@ -225,7 +268,7 @@ object MeshRuntime {
                         conv, false, System.currentTimeMillis(), text, isPrivate, msgId,
                         from.name, from.fingerprint, visible, replyToId, replyToAuthor, replyToText,
                     )
-                    if (ui == null) {
+                    if (ui == null && !store.convPrefs(conv).muted) {
                         notifyMsg(conv, if (isPrivate) from.name else "Public room", if (isPrivate) text else "${from.name}: $text")
                     }
                     ui?.invoke()
@@ -250,6 +293,7 @@ object MeshRuntime {
         b.start()
         handler.postDelayed(announcer, 3_000)
         handler.postDelayed(avatarAnnouncer, 8_000)
+        handler.postDelayed(outboxLoop, 5_000)
         ui?.invoke()
     }
 
@@ -257,6 +301,7 @@ object MeshRuntime {
     fun stop() {
         handler.removeCallbacks(announcer)
         handler.removeCallbacks(avatarAnnouncer)
+        handler.removeCallbacks(outboxLoop)
         ble?.stop(); ble = null
         messenger?.peers()?.let { cached = it }
         messenger = null
@@ -277,15 +322,53 @@ object MeshRuntime {
     }
 
     fun sendPrivate(fp: String, text: String, replyTo: Msg? = null): Boolean {
-        val m = messenger ?: return false
-        val p = m.peers().firstOrNull { it.fingerprint == fp } ?: return false
+        if (!inited) return false
         val rId = replyTo?.mid ?: ""
         val rAuth = replyTo?.let { if (it.mine) name else it.author } ?: ""
         val rTxt = replyTo?.text?.take(120) ?: ""
-        val id = m.sendPrivateReply(p, text, rId, rAuth, rTxt) ?: return false
-        store.addMsg(fp, true, System.currentTimeMillis(), text, true, id, name, fingerprint(), true, rId, rAuth, rTxt)
+        val m = messenger
+        val p = m?.peers()?.firstOrNull { it.fingerprint == fp }
+        val id = if (m != null && p != null) m.sendPrivateReply(p, text, rId, rAuth, rTxt) else null
+        val status = if (id == null) "sending" else if (links > 0) "relayed" else "sending"
+        val row = store.addMsg(
+            fp, true, System.currentTimeMillis(), text, true, id, name, fingerprint(), true, rId, rAuth, rTxt, status,
+        )
+        if (id == null && row > 0) {
+            if (store.outboxCount(fp) >= 100) {
+                store.deleteMsg(row)
+                ui?.invoke()
+                return false
+            }
+            store.outboxEnqueue(fp, fp, text, rId, rAuth, rTxt, System.currentTimeMillis(), row)
+        }
         ui?.invoke()
         return true
+    }
+
+    /** Retries queued private messages with 2s..5min backoff. Called every 5s while mesh runs. */
+    @Synchronized
+    fun flushOutbox() {
+        if (!inited) return
+        val m = messenger ?: return
+        val now = System.currentTimeMillis()
+        for (item in store.outboxDue(now)) {
+            val p = m.peers().firstOrNull { it.fingerprint == item.fp }
+            if (p == null) {
+                store.outboxReschedule(item.id, item.attempts, now)
+                continue
+            }
+            val mid = m.sendPrivateReply(p, item.text, item.replyToId, item.replyToAuthor, item.replyToText)
+            if (mid == null) {
+                store.outboxReschedule(item.id, item.attempts, now)
+            } else {
+                if (item.msgRow > 0) {
+                    store.setMid(item.msgRow, mid)
+                    store.setStatus(item.msgRow, if (links > 0) "relayed" else "sending")
+                }
+                store.outboxDone(item.id)
+            }
+        }
+        ui?.invoke()
     }
 
     fun sendReaction(conv: String, target: Msg, emoji: String) {
@@ -327,13 +410,30 @@ object MeshRuntime {
     }
 
     private fun loadOrCreate(): Identity {
-        val priv = prefs.getString("priv", null)
-        val pub = prefs.getString("pub", null)
-        if (priv != null && pub != null) {
-            try { return Identity.load(unhex(priv), unhex(pub)) } catch (_: Exception) {}
+        // Preferred: PKCS#8 private key sealed by an Android Keystore AES key.
+        val sealed = prefs.getString("priv_enc", null)
+        val pubHex = prefs.getString("pub", null)
+        if (sealed != null && pubHex != null) {
+            val pkcs8 = KeyVault.open(sealed)
+            if (pkcs8 != null) {
+                try { return Identity.load(pkcs8, unhex(pubHex)) } catch (_: Exception) {}
+            }
+        }
+        // One-time migration from the old plaintext-hex storage.
+        val legacyPriv = prefs.getString("priv", null)
+        if (legacyPriv != null && pubHex != null) {
+            try {
+                val id = Identity.load(unhex(legacyPriv), unhex(pubHex))
+                val enc = KeyVault.seal(id.privBytes())
+                if (enc != null) prefs.edit().putString("priv_enc", enc).remove("priv").apply()
+                return id
+            } catch (_: Exception) {}
         }
         val id = Identity.generate()
-        prefs.edit().putString("priv", hex(id.privBytes())).putString("pub", hex(id.pub)).apply()
+        val enc = KeyVault.seal(id.privBytes())
+        val e = prefs.edit().putString("pub", hex(id.pub))
+        if (enc != null) e.putString("priv_enc", enc) else e.putString("priv", hex(id.privBytes()))
+        e.apply()
         return id
     }
 
