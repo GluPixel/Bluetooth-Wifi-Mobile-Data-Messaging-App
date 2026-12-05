@@ -41,6 +41,8 @@ class MainActivity : Activity() {
         class MsgRow(val msg: Msg) : ChatItem()
     }
 
+    private class SectionHeader(val text: String)
+
     private lateinit var pal: Pal
     private var screen: Screen? = null
     private val stack = ArrayList<() -> Screen>()
@@ -103,7 +105,12 @@ class MainActivity : Activity() {
 
         push { HomeScreen() }
         handleIntent(intent)
-        if (hasBluetoothPermissions()) startMesh() else requestPermissions(needed(), 1)
+        if (hasBluetoothPermissions()) {
+            startMesh()
+        } else {
+            stack.clear()
+            push { OnboardingScreen() }
+        }
         showLastCrash()
     }
 
@@ -180,8 +187,13 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        if (hasBluetoothPermissions()) startMesh()
-        else Toast.makeText(this, "Bluetooth permission is needed to find nearby phones", Toast.LENGTH_LONG).show()
+        if (hasBluetoothPermissions()) {
+            startMesh()
+            stack.clear()
+            push { HomeScreen() }
+        } else {
+            Toast.makeText(this, "Bluetooth permission is needed to find nearby phones", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun push(f: () -> Screen) { stack.add(f); show(f()) }
@@ -401,17 +413,20 @@ class MainActivity : Activity() {
     inner class HomeScreen : Screen {
         private var filterMode = 0
         private var searchQuery = ""
-        private val statusTv = label("", 14f, pal.sub)
+        private val statusTv = label("", 13f, pal.sub)
         private val meshDot = View(ctx).apply { background = Ui.oval(pal.nearby) }
+        private val myAvatar = AvatarView(ctx)
+        private val outboxBar = LinearLayout(ctx)
+        private val outboxText = label("", 14f, pal.text)
         private val searchEt = EditText(ctx).apply {
-            hint = "Search chats or saved contacts"
+            hint = "Search chats, keys, peers"
             setTextColor(pal.text)
             setHintTextColor(pal.sub)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setSingleLine(true)
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.round(pal.field, dp(24).toFloat())
-            setPadding(dp(16), 0, dp(16), 0)
+            background = null
+            setPadding(dp(4), 0, dp(16), 0)
         }
         private val chipAll = TextView(ctx)
         private val chipUnread = TextView(ctx)
@@ -421,7 +436,7 @@ class MainActivity : Activity() {
         private val list = ListView(ctx)
         private val emptyHolder = FrameLayout(ctx)
         private var emptyKind = -1
-        private var items: List<MeshRuntime.Convo> = emptyList()
+        private var items: List<Any> = emptyList()
         private val banner: TextView = button("", true) {
             Updater.install(ctx) { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
         }
@@ -430,7 +445,10 @@ class MainActivity : Activity() {
             override fun getCount() = items.size
             override fun getItem(p: Int): Any = items[p]
             override fun getItemId(p: Int) = p.toLong()
-            override fun getView(p: Int, v: View?, parent: ViewGroup?): View = row(items[p])
+            override fun getView(p: Int, v: View?, parent: ViewGroup?): View {
+                val it = items[p]
+                return if (it is SectionHeader) sectionView(it.text) else row(it as MeshRuntime.Convo)
+            }
         }
 
         override val root: View = build()
@@ -468,38 +486,60 @@ class MainActivity : Activity() {
             }
             val filterScroll = HorizontalScrollView(ctx).apply {
                 isHorizontalScrollBarEnabled = false
-                setBackgroundColor(pal.bar)
-                setPadding(dp(16), dp(8), dp(16), 0)
+                setBackgroundColor(pal.bg)
+                setPadding(dp(16), dp(8), dp(16), dp(4))
                 addView(filterBar, FrameLayout.LayoutParams(WRAP, dp(32)))
+            }
+
+            val searchBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.round(pal.field, dp(24).toFloat())
+                setPadding(dp(16), 0, dp(8), 0)
+                addView(label("\u2315", 20f, pal.sub), lp(WRAP, WRAP, 0f, 0, 0, dp(6), 0))
+                addView(searchEt, lp(0, dp(44), 1f))
+            }
+            val searchWrap = LinearLayout(ctx).apply {
+                setBackgroundColor(pal.bg)
+                setPadding(dp(16), dp(4), dp(16), dp(8))
+                addView(searchBox, lp(MATCH, dp(44)))
+            }
+
+            outboxBar.orientation = LinearLayout.HORIZONTAL
+            outboxBar.gravity = Gravity.CENTER_VERTICAL
+            outboxBar.background = Ui.round(pal.surface, dp(12).toFloat())
+            outboxBar.setPadding(dp(14), dp(8), dp(14), dp(8))
+            outboxBar.visibility = View.GONE
+            outboxBar.addView(label("\u25CB", 14f, pal.warn), lp(WRAP, WRAP, 0f, 0, 0, dp(10), 0))
+            outboxBar.addView(outboxText, lp(0, WRAP, 1f))
+            outboxBar.addView(label("Outbox", 14f, pal.accent, true).apply {
+                setOnClickListener { push { NearbyScreen() } }
+            })
+            val outboxWrap = LinearLayout(ctx).apply {
+                setBackgroundColor(pal.bg)
+                setPadding(dp(16), 0, dp(16), dp(8))
+                addView(outboxBar, lp(MATCH, WRAP))
             }
 
             list.divider = ColorDrawable(pal.border)
             list.dividerHeight = dp(1)
             list.setSelector(android.R.color.transparent)
-            list.setBackgroundColor(pal.bar)
+            list.setBackgroundColor(pal.bg)
             list.adapter = listAdapter
             list.setOnItemClickListener { _, _, pos, _ ->
-                if (pos in items.indices) {
-                    val key = items[pos].key
-                    push { ChatScreen(key) }
-                }
+                val it = items.getOrNull(pos)
+                if (it is MeshRuntime.Convo) push { ChatScreen(it.key) }
             }
             list.setOnItemLongClickListener { _, _, pos, _ ->
-                if (pos in items.indices) {
-                    val c = items[pos]
+                val c = items.getOrNull(pos)
+                if (c is MeshRuntime.Convo) {
                     Toast.makeText(ctx, c.title + (if (isNearby(c.peer)) " is nearby" else ""), Toast.LENGTH_SHORT).show()
                     if (c.peer != null && !c.provisional) showConvoActions(c)
                 }
                 true
             }
 
-            val searchWrap = LinearLayout(ctx).apply {
-                setBackgroundColor(pal.bar)
-                setPadding(dp(16), dp(8), dp(16), dp(8))
-                addView(searchEt, lp(MATCH, dp(40)))
-            }
-
-            val fab = label("+", 24f, pal.mineText, true).apply {
+            val fab = label("\u270E", 24f, pal.mineText, true).apply {
                 gravity = Gravity.CENTER
                 background = Ui.oval(pal.accent)
                 contentDescription = "New chat"
@@ -511,19 +551,53 @@ class MainActivity : Activity() {
                 val inner = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     setBackgroundColor(pal.bg)
-                    addView(statusStrip("Halo", meshDot, statusTv), lp(MATCH, dp(48)))
+                    addView(homeHeader(), lp(MATCH, dp(64)))
                     addView(divider())
                     addView(searchWrap)
                     addView(filterScroll)
+                    addView(outboxWrap)
                     addView(banner, lp(MATCH, dp(44), 0f, dp(16), dp(8), dp(16), dp(8)))
                     addView(emptyHolder, lp(MATCH, WRAP))
                     addView(list, lp(MATCH, 0, 1f))
                 }
                 addView(inner, FrameLayout.LayoutParams(MATCH, MATCH))
-                addView(fab, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.RIGHT or Gravity.BOTTOM).apply {
-                    setMargins(dp(16), dp(16), dp(16), dp(16))
+                addView(fab, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.RIGHT or Gravity.BOTTOM).apply {
+                    setMargins(dp(16), dp(16), dp(20), dp(20))
                 })
             }
+        }
+
+        private fun homeHeader(): LinearLayout {
+            val pill = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.round(pal.surfaceHigh, dp(18).toFloat())
+                setPadding(dp(12), dp(6), dp(14), dp(6))
+                addView(meshDot, lp(dp(8), dp(8), 0f, 0, 0, dp(8), 0))
+                addView(statusTv)
+            }
+            return LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(pal.bar)
+                setPadding(dp(16), 0, dp(12), 0)
+                addView(label("Halo", 30f, pal.text, true), lp(WRAP, WRAP, 0f, 0, 0, dp(10), 0))
+                addView(pill, lp(WRAP, WRAP))
+                addView(View(ctx), lp(0, dp(1), 1f))
+                addView(label("\u2315", 22f, pal.text).apply {
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener { searchEt.requestFocus() }
+                })
+                myAvatar.setOnClickListener { push { ProfileScreen() } }
+                addView(myAvatar, lp(dp(36), dp(36), 0f, dp(6), 0, 0, 0))
+            }
+        }
+
+        private fun sectionView(text: String): View = label(text, 12f, pal.sub, true).apply {
+            layoutParams = AbsListView.LayoutParams(MATCH, WRAP)
+            setPadding(dp(16), dp(14), dp(16), dp(8))
+            letterSpacing = 0.08f
+            setBackgroundColor(pal.bg)
         }
 
         private fun showConvoActions(c: MeshRuntime.Convo) {
@@ -579,7 +653,7 @@ class MainActivity : Activity() {
 
         private fun applyFilter() {
             val all = try { MeshRuntime.conversations() } catch (_: Throwable) { emptyList() }
-            items = all.filter { c ->
+            val filtered = all.filter { c ->
                 val matchesChip = when (filterMode) {
                     1 -> c.unread > 0 && !c.archived
                     2 -> c.saved && !c.archived
@@ -592,8 +666,20 @@ class MainActivity : Activity() {
                     c.preview.lowercase().contains(searchQuery)
                 matchesChip && matchesSearch
             }
+            val rows = ArrayList<Any>()
+            val pinned = filtered.filter { it.pinned }
+            val rest = filtered.filter { !it.pinned }
+            if (pinned.isNotEmpty()) {
+                rows.add(SectionHeader("PINNED"))
+                rows.addAll(pinned)
+            }
+            if (rest.isNotEmpty()) {
+                rows.add(SectionHeader("ALL CHATS \u00b7 ${rest.size}"))
+                rows.addAll(rest)
+            }
+            items = rows
             listAdapter.notifyDataSetChanged()
-            if (items.isNotEmpty()) {
+            if (filtered.isNotEmpty()) {
                 emptyHolder.visibility = View.GONE
             } else {
                 emptyHolder.visibility = View.VISIBLE
@@ -662,6 +748,7 @@ class MainActivity : Activity() {
                 addView(av, lp(dp(48), dp(48), 0f, 0, 0, dp(12), 0))
                 addView(mid, lp(0, WRAP, 1f))
                 addView(right, lp(WRAP, WRAP, 0f, dp(8), 0, 0, 0))
+                addView(label("\u203A", 20f, pal.sub), lp(WRAP, WRAP, 0f, dp(6), 0, 0, 0))
             }
         }
 
@@ -674,8 +761,18 @@ class MainActivity : Activity() {
             styleChip(chipArchived, "Archived", filterMode == 4) { filterMode = 4; refresh() }
 
             val on = MeshRuntime.running
-            meshDot.background = Ui.oval(if (on) pal.nearby else pal.sub)
-            statusTv.text = if (on) "Mesh on" else "Mesh off"
+            val peerCount = try { MeshRuntime.peers().count { isNearby(it) } } catch (_: Throwable) { 0 }
+            meshDot.background = Ui.oval(if (on && peerCount > 0) pal.nearby else if (on) pal.warn else pal.sub)
+            statusTv.text = when {
+                !on -> "Mesh off"
+                peerCount == 0 -> "Scanning for peers"
+                else -> "Mesh active \u00b7 $peerCount peer" + (if (peerCount == 1) "" else "s")
+            }
+            myAvatar.set(MeshRuntime.name.ifBlank { "Me" }, MeshRuntime.fingerprint(), MeshRuntime.avatar)
+            myAvatar.plain(pal)
+            val queued = try { MeshRuntime.queuedCount() } catch (_: Throwable) { 0 }
+            outboxBar.visibility = if (queued > 0) View.VISIBLE else View.GONE
+            outboxText.text = "$queued message" + (if (queued == 1) "" else "s") + " waiting for a carrier"
             applyFilter()
             val upd = try { Updater.available(ctx) } catch (_: Throwable) { false }
             banner.visibility = if (upd) View.VISIBLE else View.GONE
@@ -756,6 +853,10 @@ class MainActivity : Activity() {
                 }
                 addView(col, lp(0, WRAP, 1f))
                 if (!isPublic) {
+                    addView(label("\u24D8", 22f, pal.text).apply {
+                        setPadding(dp(10), dp(10), dp(6), dp(10))
+                        setOnClickListener { push { PeerScreen(conv) } }
+                    })
                     isClickable = true
                     setOnClickListener { push { PeerScreen(conv) } }
                 }
@@ -897,7 +998,7 @@ class MainActivity : Activity() {
 
             val bigR = dp(12).toFloat()
             val smallR = dp(4).toFloat()
-            val bgColor = if (m.mine) pal.mine else pal.them
+            val bgColor = if (m.mine) pal.mine else Color.TRANSPARENT
             val shape = if (m.mine) {
                 Ui.bubbleShape(
                     bgColor,
@@ -918,7 +1019,8 @@ class MainActivity : Activity() {
 
             val col = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                if (m.mine) setPadding(dp(12), dp(10), dp(12), dp(8))
+                else setPadding(0, dp(2), 0, 0)
                 background = shape
                 setOnLongClickListener { showMessageActions(m); true }
             }
@@ -956,16 +1058,21 @@ class MainActivity : Activity() {
                 setTextIsSelectable(true)
             }, lp(WRAP, WRAP))
 
+            var metaBelow: LinearLayout? = null
             if (!sameNext || m.reactions.isNotEmpty()) {
                 // Single tick = handed to a phone; double tick = the peer confirmed arrival.
                 // Store-and-forward has no read state, so there is deliberately no read receipt.
                 val meta = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    gravity = if (m.mine) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL
+                    if (!m.mine) {
+                        background = Ui.round(pal.surfaceHigh, dp(12).toFloat())
+                        setPadding(dp(8), dp(3), dp(8), dp(3))
+                    }
                 }
                 if (!m.mine && m.hops >= 0) {
                     val hopText = if (m.hops == 0) "direct" else if (m.hops == 1) "1 hop" else "${m.hops} hops"
-                    meta.addView(label(hopText, 12f, pal.sub), lp(WRAP, WRAP, 0f, 0, 0, dp(4), 0))
+                    meta.addView(label(hopText, 12f, pal.sub), lp(WRAP, WRAP, 0f, 0, 0, dp(6), 0))
                 }
                 meta.addView(label(Ui.timeText(m.ts), 12f, if (m.mine) pal.mineText else pal.sub))
                 if (m.mine && m.priv) {
@@ -977,13 +1084,18 @@ class MainActivity : Activity() {
                     }
                     meta.addView(TickView(ctx, state.first, state.second), lp(dp(12), dp(12), 0f, dp(4), 0, 0, 0))
                 }
-                col.addView(meta, lp(WRAP, WRAP, 0f, 0, dp(2), 0, 0).apply { gravity = Gravity.END })
+                if (m.mine) {
+                    col.addView(meta, lp(WRAP, WRAP, 0f, 0, dp(2), 0, 0).apply { gravity = Gravity.END })
+                } else {
+                    metaBelow = meta
+                }
             }
 
             val stackCol = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = if (m.mine) Gravity.END else Gravity.START
                 addView(col, lp(WRAP, WRAP))
+                metaBelow?.let { addView(it, lp(WRAP, WRAP, 0f, 0, dp(4), 0, 0)) }
             }
 
             if (m.mine && m.priv && m.status == "sent" && !m.delivered && m.couriers > 0) {
@@ -1118,6 +1230,61 @@ class MainActivity : Activity() {
         }
     }
 
+    // ================= ONBOARDING: permissions and first start =================
+
+    inner class OnboardingScreen : Screen {
+        override val root: View = build()
+
+        private fun permRow(title: String, body: String): LinearLayout = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            val col = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(label(title, 16f, pal.text, true))
+                addView(label(body, 13f, pal.sub))
+            }
+            addView(col, lp(0, WRAP, 1f))
+            addView(label("\u2713", 18f, pal.ok, true).apply { setPadding(dp(8), 0, dp(8), 0) })
+        }
+
+        private fun build(): View {
+            val mark = label("H", 34f, pal.mineText, true).apply {
+                gravity = Gravity.CENTER
+                background = Ui.round(pal.accent, dp(20).toFloat())
+            }
+            val body = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(pal.bg)
+                setPadding(dp(24), dp(40), dp(24), dp(24))
+                addView(mark, lp(dp(72), dp(72)))
+                addView(label("Halo", 32f, pal.text, true), lp(WRAP, WRAP, 0f, 0, dp(20), 0, 0))
+                addView(label("Offline messaging over Bluetooth. No internet, no accounts.", 15f, pal.sub), lp(MATCH, WRAP, 0f, 0, dp(6), 0, 0))
+                addView(label("STEP 1 OF 2", 12f, pal.accent, true), lp(WRAP, WRAP, 0f, 0, dp(24), 0, dp(8)))
+                val card = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = Ui.round(pal.surface, dp(12).toFloat())
+                    addView(permRow("Bluetooth", "Find and talk to phones around you"))
+                    addView(divider())
+                    addView(permRow("Nearby devices", "Connect directly, no internet needed"))
+                    addView(divider())
+                    addView(permRow("Notifications", "Know when a message arrives"))
+                }
+                addView(card, lp(MATCH, WRAP))
+                addView(button("Start mesh", true) {
+                    try { requestPermissions(needed(), 1) } catch (_: Throwable) { startMesh() }
+                }, lp(MATCH, dp(48), 0f, 0, dp(24), 0, 0))
+                addView(label("Halo never uses your location or the internet. Messages stay on the mesh until they arrive.", 12f, pal.sub), lp(MATCH, WRAP, 0f, 0, dp(16), 0, 0))
+            }
+            return ScrollView(ctx).apply {
+                setBackgroundColor(pal.bg)
+                addView(body)
+            }
+        }
+
+        override fun refresh() {}
+    }
+
     // ================= SHARED CONTROLS =================
 
     private fun subLabel(text: String): TextView = label(text, 12f, pal.sub)
@@ -1180,6 +1347,7 @@ class MainActivity : Activity() {
     inner class NearbyScreen : Screen {
         private val statusTv = label("", 14f, pal.sub)
         private val meshDot = View(ctx).apply { background = Ui.oval(pal.nearby) }
+        private val radar = RadarView(ctx, 0, pal.border, pal.nearby, pal.accent)
         private val list = ListView(ctx)
         private val emptyHolder = FrameLayout(ctx)
         private var emptyKind = -1
@@ -1208,6 +1376,8 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bg)
                 addView(statusStrip("Nearby", meshDot, statusTv) { pop() }, lp(MATCH, dp(48)))
                 addView(divider())
+                addView(label("IN RANGE", 12f, pal.sub, true).apply { setPadding(dp(16), dp(12), dp(16), 0); letterSpacing = 0.08f }, lp(MATCH, WRAP))
+                addView(radar, lp(MATCH, dp(190), 0f, dp(16), dp(8), dp(16), dp(8)))
                 addView(emptyHolder, lp(MATCH, WRAP))
                 addView(list, lp(MATCH, 0, 1f))
             }
@@ -1231,21 +1401,34 @@ class MainActivity : Activity() {
                 "Phone " + p.fingerprint.replace("-", "").takeLast(4).uppercase()
             } else p.name
             val queued = MeshRuntime.queuedFor(p.fingerprint)
+            val av = AvatarView(ctx).apply {
+                set(name, p.fingerprint, p.avatar)
+                plain(pal)
+            }
+            val titleRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(label(name, 16f, pal.text, true).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (MeshRuntime.isVerified(p.fingerprint)) addView(label(" \u2713", 12f, pal.ok, true))
+            }
+            val mid = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(titleRow)
+                addView(label(distance, 13f, pal.sub))
+            }
             return LinearLayout(ctx).apply {
-                layoutParams = AbsListView.LayoutParams(MATCH, dp(56))
+                layoutParams = AbsListView.LayoutParams(MATCH, dp(64))
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(pal.bar)
                 setPadding(dp(16), 0, dp(16), 0)
-                addView(label(name, 16f, pal.text).apply {
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    maxWidth = resources.displayMetrics.widthPixels - dp(190)
-                })
-                addView(SignalBarsView(ctx, lv, pal.accent, pal.border), lp(dp(13), dp(14), 0f, dp(8), 0, dp(8), 0))
-                addView(View(ctx), lp(0, dp(1), 1f))
-                addView(label(distance, 14f, pal.sub))
-                addView(label(Ui.ago(System.currentTimeMillis() - p.lastSeen), 12f, pal.sub), lp(WRAP, WRAP, 0f, dp(8), 0, 0, 0))
+                addView(av, lp(dp(44), dp(44), 0f, 0, 0, dp(12), 0))
+                addView(mid, lp(0, WRAP, 1f))
+                addView(SignalBarsView(ctx, lv, pal.accent, pal.border), lp(dp(13), dp(14), 0f, 0, 0, dp(10), 0))
+                addView(label(Ui.ago(System.currentTimeMillis() - p.lastSeen), 12f, pal.sub))
                 if (queued > 0) {
                     addView(label("$queued waiting", 12f, 0xFF0E131A.toInt(), true).apply {
                         setPadding(dp(8), dp(2), dp(8), dp(2))
@@ -1280,6 +1463,7 @@ class MainActivity : Activity() {
             statusTv.text = if (on) "Mesh on" else "Mesh off"
             val all = try { MeshRuntime.peers() } catch (_: Throwable) { emptyList() }
             items = all.filter { isNearby(it) }.sortedByDescending { it.lastSeen }
+            radar.peers(items.size)
             listAdapter.notifyDataSetChanged()
             if (items.isNotEmpty()) {
                 emptyHolder.visibility = View.GONE

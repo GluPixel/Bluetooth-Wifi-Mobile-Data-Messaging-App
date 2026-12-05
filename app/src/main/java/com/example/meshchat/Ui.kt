@@ -375,6 +375,39 @@ class SignalBarsView(context: Context, private val level: Int, private val on: I
     }
 }
 
+/** Flat concentric-ring mesh radar with a dot per nearby peer. */
+class RadarView(context: Context, private var count: Int, private val ring: Int, private val dot: Int, private val accent: Int) : View(context) {
+    fun peers(n: Int) { count = n; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w / 2f
+        val cy = h / 2f
+        val d = context.resources.displayMetrics.density
+        val maxR = min(w, h) / 2f - 6f * d
+        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f * d
+            color = ring
+        }
+        for (i in 1..3) canvas.drawCircle(cx, cy, maxR * i / 3f, line)
+        val center = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
+        canvas.drawCircle(cx, cy, 6f * d, center)
+        val n = count.coerceIn(0, 6)
+        if (n == 0) return
+        val pd = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dot }
+        for (i in 0 until n) {
+            val angle = (Math.PI * 2.0 * i / n) - Math.PI / 2.0
+            val r = maxR * (0.45f + 0.18f * (i % 3))
+            val x = cx + (Math.cos(angle) * r).toFloat()
+            val y = cy + (Math.sin(angle) * r).toFloat()
+            canvas.drawCircle(x, y, 7f * d, pd)
+        }
+    }
+}
+
 /** Paper plane for the send button. */
 class PlaneView(context: Context, tint: Int) : View(context) {
     var tint: Int = tint
