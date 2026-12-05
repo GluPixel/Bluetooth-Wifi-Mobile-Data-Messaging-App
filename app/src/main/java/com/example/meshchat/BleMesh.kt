@@ -103,7 +103,7 @@ class BleMesh(
     /**
      * An uncaught exception on any thread kills the whole app, and Bluetooth callbacks arrive on
      * threads we do not own. Everything that runs off the main thread goes through this guard, so a
-     * radio, permission or database hiccup is logged instead of closing MeshChat.
+     * radio, permission or database hiccup is logged instead of closing Halo.
      */
     private fun guarded(what: String, body: () -> Unit) {
         try {

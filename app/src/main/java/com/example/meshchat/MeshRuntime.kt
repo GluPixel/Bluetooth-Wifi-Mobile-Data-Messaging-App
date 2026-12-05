@@ -76,7 +76,7 @@ object MeshRuntime {
         private set
 
     // These run on the main thread, where an uncaught exception closes the app. Each one is guarded
-    // and always re-posts itself, so one bad announce can never take MeshChat down.
+    // and always re-posts itself, so one bad announce can never take Halo down.
     private val announcer = object : Runnable {
         override fun run() {
             try { messenger?.announce() } catch (t: Throwable) { addDiag("announce failed: ${t.javaClass.simpleName}") }

@@ -1,4 +1,4 @@
-# MeshChat
+# Halo
 
 Offline-first Android messenger over Bluetooth Low Energy. Messages are end-to-end encrypted
 (P-256 ECDH + HKDF-SHA256 + AES-256-GCM), relayed phone-to-phone, and queued on the device when no

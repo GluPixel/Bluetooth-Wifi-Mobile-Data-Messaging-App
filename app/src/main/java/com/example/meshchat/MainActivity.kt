@@ -117,7 +117,7 @@ class MainActivity : Activity() {
                 setPadding(dp(24), dp(48), dp(24), dp(24))
                 typeface = Typeface.MONOSPACE
                 textSize = 12f
-                text = "MeshChat could not start.\n\n$detail"
+                text = "Halo could not start.\n\n$detail"
             })
         } catch (_: Throwable) { }
     }
@@ -127,7 +127,7 @@ class MainActivity : Activity() {
         if (text.isEmpty()) return
         try {
             AlertDialog.Builder(this)
-                .setTitle("MeshChat closed unexpectedly last time")
+                .setTitle("Halo closed unexpectedly last time")
                 .setMessage(text.lines().take(8).joinToString("\n") + "\n\nThe full details are in Profile > Connection log.")
                 .setPositiveButton("OK", null)
                 .show()
@@ -511,7 +511,7 @@ class MainActivity : Activity() {
                 val inner = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     setBackgroundColor(pal.bg)
-                    addView(statusStrip("MeshChat", meshDot, statusTv), lp(MATCH, dp(48)))
+                    addView(statusStrip("Halo", meshDot, statusTv), lp(MATCH, dp(48)))
                     addView(divider())
                     addView(searchWrap)
                     addView(filterScroll)
@@ -558,7 +558,7 @@ class MainActivity : Activity() {
             val view = when (kind) {
                 IconView.BT_OFF -> emptyState(
                     kind, "Bluetooth is off",
-                    "MeshChat works over Bluetooth with no internet. Turn it on to see nearby phones.",
+                    "Halo works over Bluetooth with no internet. Turn it on to see nearby phones.",
                     "Turn on Bluetooth",
                 ) {
                     try {
@@ -1262,13 +1262,13 @@ class MainActivity : Activity() {
             val view = if (kind == IconView.BT_OFF) {
                 emptyState(
                     kind, "Bluetooth is off",
-                    "MeshChat works over Bluetooth with no internet. Turn it on to see nearby phones.",
+                    "Halo works over Bluetooth with no internet. Turn it on to see nearby phones.",
                     "Turn on Bluetooth",
                 ) { requestBluetooth() }
             } else {
                 emptyState(
                     kind, "Nobody nearby",
-                    "Bluetooth mesh needs one other phone running MeshChat in range.",
+                    "Bluetooth mesh needs one other phone running Halo in range.",
                 )
             }
             emptyHolder.addView(view, FrameLayout.LayoutParams(MATCH, WRAP))
@@ -1458,7 +1458,7 @@ class MainActivity : Activity() {
                 addView(label("Your address", 14f, pal.sub, true))
                 addView(keyTv, lp(MATCH, WRAP, 0f, 0, dp(8), 0, dp(12)))
                 addView(button("Copy my key", true) {
-                    copyText("MeshChat key", MeshRuntime.fingerprint(), "Key copied")
+                    copyText("Halo key", MeshRuntime.fingerprint(), "Key copied")
                 }, lp(MATCH, dp(44)))
                 addView(subLabel("Share this key so a phone out of range can add you."), lp(MATCH, WRAP, 0f, 0, dp(10), 0, 0))
             }
@@ -1470,7 +1470,7 @@ class MainActivity : Activity() {
                 addView(divider())
                 addView(settingRow("Connection log", subLabel("Links, radio details and the last crash"), chevron()) { showLog() })
                 addView(divider())
-                addView(settingRow("About MeshChat", subLabel("Build " + Updater.currentBuild(this@MainActivity)), chevron()) { checkUpdate() })
+                addView(settingRow("About Halo", subLabel("Build " + Updater.currentBuild(this@MainActivity)), chevron()) { checkUpdate() })
             }
             val body = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1523,7 +1523,7 @@ class MainActivity : Activity() {
             AlertDialog.Builder(ctx)
                 .setTitle("Connection log")
                 .setView(scroll)
-                .setPositiveButton("Copy") { _, _ -> copyText("MeshChat log", tv.text.toString(), "Log copied") }
+                .setPositiveButton("Copy") { _, _ -> copyText("Halo log", tv.text.toString(), "Log copied") }
                 .setNegativeButton("Close", null)
                 .show()
         }

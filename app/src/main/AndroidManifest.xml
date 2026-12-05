@@ -15,7 +15,7 @@
 
     <!-- Local-first: keys, history and the outbox never leave the device through backups. -->
     <application
-        android:label="MeshChat"
+        android:label="Halo"
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"

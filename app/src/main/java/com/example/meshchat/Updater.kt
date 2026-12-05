@@ -72,7 +72,7 @@ object Updater {
         val app = ctx.applicationContext
         val url = apkUrl ?: return
         if (!app.packageManager.canRequestPackageInstalls()) {
-            status = "Allow installs from MeshChat, come back, then tap Install again."
+            status = "Allow installs from Halo, come back, then tap Install again."
             ctx.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}"))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

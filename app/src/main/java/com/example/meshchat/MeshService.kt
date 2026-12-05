@@ -47,10 +47,10 @@ class MeshService : Service() {
 
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("mesh", "MeshChat running", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel("mesh", "Halo running", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "mesh")
-            .setContentTitle("MeshChat is running")
+            .setContentTitle("Halo is running")
             .setContentText("Relaying messages over Bluetooth")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(open)

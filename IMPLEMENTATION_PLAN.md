@@ -1,4 +1,4 @@
-# MeshChat implementation plan
+# Halo implementation plan
 
 ## Research round 2 decisions (Part 1: UI and BLE)
 
