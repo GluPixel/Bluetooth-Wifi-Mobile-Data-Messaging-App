@@ -30,7 +30,13 @@ class Pal(
     val themText: Int,
     val ok: Int,
     val warn: Int,
+    val err: Int,
     val border: Int,
+    val unreadBg: Int,
+    val unreadText: Int,
+    val nearby: Int,
+    val quoteMine: Int,
+    val quoteTheirs: Int,
     val dark: Boolean,
 )
 
@@ -53,7 +59,13 @@ object Ui {
             themText = 0xFFF1F5F9.toInt(),
             ok = 0xFF34D399.toInt(),
             warn = 0xFFFBBF24.toInt(),
+            err = 0xFFF87171.toInt(),
             border = 0xFF2B384A.toInt(),
+            unreadBg = 0xFF38BDF8.toInt(),
+            unreadText = 0xFF0E131A.toInt(),
+            nearby = 0xFF34D399.toInt(),
+            quoteMine = 0xFF0369A1.toInt(),
+            quoteTheirs = 0xFF222D3D.toInt(),
             dark = true,
         ) else Pal(
             bg = 0xFFF4F7FB.toInt(),
@@ -71,7 +83,13 @@ object Ui {
             themText = 0xFF0F172A.toInt(),
             ok = 0xFF059669.toInt(),
             warn = 0xFFD97706.toInt(),
+            err = 0xFFDC2626.toInt(),
             border = 0xFFE2E8F0.toInt(),
+            unreadBg = 0xFF0284C7.toInt(),
+            unreadText = 0xFFFFFFFF.toInt(),
+            nearby = 0xFF059669.toInt(),
+            quoteMine = 0xFF0369A1.toInt(),
+            quoteTheirs = 0xFFEBF1F8.toInt(),
             dark = false,
         )
     }
@@ -129,6 +147,11 @@ object Ui {
         else (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
     }
 
+    fun dayText(ts: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = ts }
+        return SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(cal.time)
+    }
+
     fun timeText(ts: Long): String {
         if (ts <= 0L) return ""
         val now = Calendar.getInstance()
@@ -173,6 +196,7 @@ object Ui {
 class AvatarView(context: Context) : View(context) {
     private var labelText = "?"
     private var bgColor = Ui.avatarColor("default")
+    private var fgColor = Color.WHITE
     private var photo: Bitmap? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -185,6 +209,13 @@ class AvatarView(context: Context) : View(context) {
         photo = null
         labelText = glyph
         bgColor = color
+        invalidate()
+    }
+
+    /** Spec style: raised circle with accent initials. */
+    fun plain(pal: Pal) {
+        bgColor = pal.surfaceHigh
+        fgColor = pal.accent
         invalidate()
     }
 
@@ -219,9 +250,147 @@ class AvatarView(context: Context) : View(context) {
             paint.shader = null
             paint.color = bgColor
             canvas.drawCircle(cx, cy, r, paint)
+            textPaint.color = fgColor
             textPaint.textSize = r * if (labelText.length <= 1) 1.05f else 0.72f
             val yOffset = (textPaint.descent() + textPaint.ascent()) / 2f
             canvas.drawText(labelText, cx, cy - yOffset, textPaint)
         }
+    }
+}
+/** Delivery state glyph, 12dp: clock = waiting, check = handed to a phone, double check = arrived, ! = failed. */
+class TickView(context: Context, private val mode: Int, tint: Int) : View(context) {
+    companion object { const val CLOCK = 0; const val CHECK = 1; const val CHECK2 = 2; const val FAIL = 3 }
+
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * context.resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = tint
+    }
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = tint
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val s = min(w, h)
+        val p = Path()
+        when (mode) {
+            CLOCK -> {
+                canvas.drawCircle(s / 2f, s / 2f, s / 2f - stroke.strokeWidth / 2f, stroke)
+                canvas.drawLine(s / 2f, s / 2f, s / 2f, s * 0.28f, stroke)
+                canvas.drawLine(s / 2f, s / 2f, s * 0.68f, s * 0.58f, stroke)
+            }
+            CHECK -> check(p, s, 0f)
+            CHECK2 -> {
+                check(p, s, -s * 0.20f)
+                canvas.drawPath(p, stroke)
+                p.reset()
+                check(p, s, s * 0.20f)
+            }
+            else -> {
+                textPaint.textSize = s
+                val y = (textPaint.descent() + textPaint.ascent()) / 2f
+                canvas.drawText("!", s / 2f, s / 2f - y, textPaint)
+            }
+        }
+        if (mode == CHECK || mode == CHECK2) canvas.drawPath(p, stroke)
+    }
+
+    private fun check(p: Path, s: Float, dx: Float) {
+        p.moveTo(s * 0.14f + dx, s * 0.54f)
+        p.lineTo(s * 0.40f + dx, s * 0.80f)
+        p.lineTo(s * 0.86f + dx, s * 0.22f)
+    }
+}
+
+/** Empty-state icons drawn with strokes: speech bubble, nearby arcs, magnifier, Bluetooth off. */
+class IconView(context: Context, private val kind: Int, private val tint: Int, private val strike: Int) : View(context) {
+    companion object { const val CHAT = 0; const val NEARBY = 1; const val SEARCH = 2; const val BT_OFF = 3 }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w / 2f
+        val cy = h / 2f
+        val d = Ui.dp(context, 1).toFloat()
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f * d
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = tint
+        }
+        when (kind) {
+            CHAT -> {
+                canvas.drawRoundRect(RectF(cx - 24f * d, cy - 22f * d, cx + 24f * d, cy + 18f * d), 12f * d, 12f * d, p)
+                val tail = Path().apply {
+                    moveTo(cx - 10f * d, cy + 18f * d)
+                    lineTo(cx - 14f * d, cy + 28f * d)
+                    lineTo(cx + 2f * d, cy + 18f * d)
+                }
+                canvas.drawPath(tail, p)
+            }
+            NEARBY, BT_OFF -> {
+                val base = cy + 16f * d
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint }
+                canvas.drawCircle(cx, base, 6f * d, fill)
+                for (r in intArrayOf(16, 26, 36)) {
+                    canvas.drawArc(RectF(cx - r * d, base - r * d, cx + r * d, base + r * d), 200f, 140f, false, p)
+                }
+                if (kind == BT_OFF) {
+                    val sp = Paint(p).apply { color = strike }
+                    canvas.drawLine(cx - 22f * d, base + 12f * d, cx + 22f * d, base - 40f * d, sp)
+                }
+            }
+            else -> {
+                canvas.drawCircle(cx - 4f * d, cy - 4f * d, 14f * d, p)
+                canvas.drawLine(cx + 6f * d, cy + 6f * d, cx + 18f * d, cy + 18f * d, p)
+            }
+        }
+    }
+}
+
+/** Three bars, filled by signal strength. */
+class SignalBarsView(context: Context, private val level: Int, private val on: Int, private val off: Int) : View(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(Ui.dp(context, 13), Ui.dp(context, 14))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val d = Ui.dp(context, 1).toFloat()
+        val heights = floatArrayOf(6f, 10f, 14f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        for (i in 0..2) {
+            p.color = if (i < level) on else off
+            val left = i * 5f * d
+            canvas.drawRect(RectF(left, 14f * d - heights[i] * d, left + 3f * d, 14f * d), p)
+        }
+    }
+}
+
+/** Paper plane for the send button. */
+class PlaneView(context: Context, tint: Int) : View(context) {
+    var tint: Int = tint
+        set(v) { field = v; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val path = Path().apply {
+            moveTo(w * 0.08f, h * 0.46f)
+            lineTo(w * 0.92f, h * 0.10f)
+            lineTo(w * 0.62f, h * 0.90f)
+            lineTo(w * 0.46f, h * 0.56f)
+            close()
+        }
+        canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint })
     }
 }

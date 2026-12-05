@@ -153,3 +153,22 @@
 - E2EE versus reach: no-app recipients break E2EE at the carrier unless the link carries the key.
 - Crowd congestion and battery drain with many nearby nodes.
 - Store review for BLE background and SMS permissions.
+
+## v6 UI slice (this drop)
+
+- `MainActivity.kt` now carries all five screens in code to the UI Designer's spec v2: Home (status
+  strip, search field, filter chips, conversation rows with avatar, preview, time, unread badge,
+  nearby dot), Chat (day separators, mine/theirs bubbles, reply quote, reaction pills, delivery
+  glyphs, typing line, send button), Nearby (signal bars, distance words, waiting pill, empty
+  states), Peer profile (60-digit safety number, verify, saved contact, typing switches) and My
+  profile (avatar and photo picker, name editor, own key with copy, mesh on/off, older-build switch,
+  connection log, build number).
+- Shared controls: 56dp setting rows, accent switches that refresh without re-saving, 44dp buttons,
+  8dp radius, 48dp status strip, 80dp empty-state icons.
+- `Ui.kt` gains the 12dp delivery glyph (`TickView`: clock, check, double check, failure mark), the
+  signal-bars view, the empty-state icon view and rounded avatar view.
+- Build fix in this slice: `TickView` stroke width used a deprecated dp helper with a fractional
+  value; it now uses display density directly.
+- Verified: `gradle --offline assembleDebug` BUILD SUCCESSFUL; mesh core simulator `tools/MeshSim`
+  passes all 49 checks (direct, relayed, six-phone chain, pairing, rotating IDs, typing, public
+  room, old-build compatibility, buffer caps, forgery rejection, store-and-forward, receipts).

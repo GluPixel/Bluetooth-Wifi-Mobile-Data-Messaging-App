@@ -25,6 +25,7 @@ class Msg(
     val reactions: String = "",
     val status: String = "",
     val hops: Int = -1,
+    val couriers: Int = 0,
 )
 
 /** A private message waiting for a link or for the peer to come near again. */
@@ -40,6 +41,8 @@ class OutboxItem(
     val attempts: Int,
     val nextTry: Long,
     val msgRow: Long,
+    val mid: String = "",
+    val prov: Boolean = false,
 )
 
 class ConvPrefs(
@@ -53,9 +56,9 @@ class ConvPrefs(
 )
 
 /** Saves chat history, reactions, replies, contacts, per-conversation flags and the retry outbox. */
-class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 5) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 6) {
     private val cols =
-        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status, hops"
+        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status, hops, couriers"
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -64,7 +67,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 "conv TEXT, mine INTEGER, ts INTEGER, text TEXT, priv INTEGER, " +
                 "mid TEXT, delivered INTEGER DEFAULT 0, author TEXT, afp TEXT, " +
                 "reply_to_id TEXT DEFAULT '', reply_to_author TEXT DEFAULT '', reply_to_text TEXT DEFAULT '', " +
-                "reactions TEXT DEFAULT '', read INTEGER DEFAULT 1, status TEXT DEFAULT '', hops INTEGER DEFAULT -1)"
+                "reactions TEXT DEFAULT '', read INTEGER DEFAULT 1, status TEXT DEFAULT '', hops INTEGER DEFAULT -1, " +
+                "couriers INTEGER DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_conv ON msgs(conv)")
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_mid ON msgs(mid)")
@@ -72,13 +76,14 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
             "CREATE TABLE IF NOT EXISTS peers(fp TEXT PRIMARY KEY, pub BLOB, name TEXT, avatar BLOB, " +
                 "seen INTEGER, saved INTEGER DEFAULT 0, pin INTEGER DEFAULT 0, mute INTEGER DEFAULT 0, " +
                 "archived INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, " +
-                "typing INTEGER DEFAULT 0, typing_live INTEGER DEFAULT 0)"
+                "typing INTEGER DEFAULT 0, typing_live INTEGER DEFAULT 0, relay TEXT DEFAULT '')"
         )
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS outbox(" +
                 "_id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, fp TEXT, text TEXT, " +
                 "reply_to_id TEXT DEFAULT '', reply_to_author TEXT DEFAULT '', reply_to_text TEXT DEFAULT '', " +
-                "created INTEGER, attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0, msg_row INTEGER DEFAULT -1)"
+                "created INTEGER, attempts INTEGER DEFAULT 0, next_try INTEGER DEFAULT 0, msg_row INTEGER DEFAULT -1, " +
+                "mid TEXT DEFAULT '', prov INTEGER DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS outbox_fp ON outbox(fp)")
     }
@@ -119,6 +124,16 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 try { db.execSQL(ddl) } catch (_: Exception) {}
             }
         }
+        if (oldVersion < 6) {
+            for (ddl in listOf(
+                "ALTER TABLE msgs ADD COLUMN couriers INTEGER DEFAULT 0",
+                "ALTER TABLE peers ADD COLUMN relay TEXT DEFAULT ''",
+                "ALTER TABLE outbox ADD COLUMN mid TEXT DEFAULT ''",
+                "ALTER TABLE outbox ADD COLUMN prov INTEGER DEFAULT 0",
+            )) {
+                try { db.execSQL(ddl) } catch (_: Exception) {}
+            }
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -144,6 +159,7 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 reactions = if (c.isNull(13)) "" else (c.getString(13) ?: ""),
                 status = if (c.isNull(14)) "" else (c.getString(14) ?: ""),
                 hops = if (c.isNull(15)) -1 else c.getInt(15),
+                couriers = if (c.isNull(16)) 0 else c.getInt(16),
             )
         } catch (_: Exception) {
             null
@@ -203,6 +219,13 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
 
     fun setMid(rowId: Long, mid: String) {
         try { writableDatabase.execSQL("UPDATE msgs SET mid=? WHERE _id=?", arrayOf<Any>(mid, rowId)) } catch (_: Exception) {}
+    }
+
+    /** How many relays are carrying this outgoing message. */
+    fun setCouriers(mid: String, couriers: Int) {
+        try {
+            writableDatabase.execSQL("UPDATE msgs SET couriers=? WHERE mid=? AND mine=1", arrayOf<Any>(couriers, mid))
+        } catch (_: Exception) {}
     }
 
     fun toggleReaction(targetMid: String?, fallbackRowId: Long, emoji: String, reactorFp: String) {
@@ -357,8 +380,9 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         return out
     }
 
-    fun savePeer(p: Messenger.Peer, savedOverride: Boolean? = null) {
-        if (p.pub == null || p.pub.size != Crypto.PUB_LEN) return
+    /** Phones that have only a short-lived key are never stored: their key expires in 15 minutes. */
+    fun savePeer(p: Messenger.Peer, savedOverride: Boolean? = null, relay: String? = null) {
+        if (p.pub == null || p.pub.size != Crypto.PUB_LEN || p.provisional) return
         try {
             val flags = convPrefs(p.fingerprint)
             val keepSaved = savedOverride ?: flags.saved
@@ -368,6 +392,7 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 put("name", p.name)
                 put("avatar", p.avatar)
                 put("seen", p.lastSeen)
+                if (relay != null) put("relay", relay)
                 put("saved", if (keepSaved) 1 else 0)
                 put("pin", if (flags.pinned) 1 else 0)
                 put("mute", if (flags.muted) 1 else 0)
@@ -379,6 +404,25 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
             writableDatabase.insertWithOnConflict("peers", null, v, SQLiteDatabase.CONFLICT_REPLACE)
         } catch (_: Exception) {
         }
+    }
+
+    fun peerRelay(fp: String): String {
+        return try {
+            readableDatabase.rawQuery("SELECT relay FROM peers WHERE fp=? LIMIT 1", arrayOf(fp)).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getString(0) ?: "" else ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** A first-contact chat moves from the short-lived key to the contact's real identity. */
+    fun rekeyConv(oldFp: String, newFp: String) {
+        try {
+            writableDatabase.execSQL("UPDATE msgs SET conv=? WHERE conv=?", arrayOf<Any>(newFp, oldFp))
+            writableDatabase.execSQL("UPDATE outbox SET conv=?, fp=? WHERE fp=?", arrayOf<Any>(newFp, newFp, oldFp))
+            writableDatabase.delete("peers", "fp=?", arrayOf(oldFp))
+        } catch (_: Exception) {}
     }
 
     fun loadPeers(): List<Messenger.Peer> {
@@ -428,6 +472,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         replyToText: String,
         created: Long,
         msgRow: Long,
+        mid: String = "",
+        prov: Boolean = false,
     ): Long {
         return try {
             val v = ContentValues().apply {
@@ -441,6 +487,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 put("attempts", 0)
                 put("next_try", created)
                 put("msg_row", msgRow)
+                put("mid", mid)
+                put("prov", if (prov) 1 else 0)
             }
             writableDatabase.insert("outbox", null, v)
         } catch (_: Exception) {
@@ -448,11 +496,16 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         }
     }
 
+    /** First-contact messages cannot outlive the short-lived key they were sealed to. */
+    fun outboxPurge(cutoff: Long) {
+        try { writableDatabase.execSQL("DELETE FROM outbox WHERE prov=1 AND created<?", arrayOf<Any>(cutoff)) } catch (_: Exception) {}
+    }
+
     fun outboxDue(now: Long, limit: Int = 20): List<OutboxItem> {
         val out = ArrayList<OutboxItem>()
         try {
             readableDatabase.rawQuery(
-                "SELECT _id, conv, fp, text, reply_to_id, reply_to_author, reply_to_text, created, attempts, next_try, msg_row " +
+                "SELECT _id, conv, fp, text, reply_to_id, reply_to_author, reply_to_text, created, attempts, next_try, msg_row, mid, prov " +
                     "FROM outbox WHERE next_try<=? ORDER BY _id ASC LIMIT ?",
                 arrayOf(now.toString(), limit.toString()),
             ).use { c ->
@@ -470,6 +523,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                             attempts = if (c.isNull(8)) 0 else c.getInt(8),
                             nextTry = if (c.isNull(9)) 0L else c.getLong(9),
                             msgRow = if (c.isNull(10)) -1L else c.getLong(10),
+                            mid = if (c.isNull(11)) "" else (c.getString(11) ?: ""),
+                            prov = !c.isNull(12) && c.getInt(12) == 1,
                         )
                     )
                 }

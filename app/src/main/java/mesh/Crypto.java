@@ -5,6 +5,8 @@ import javax.crypto.KeyAgreement;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
@@ -17,6 +19,8 @@ import java.util.Arrays;
  */
 public final class Crypto {
     public static final int PUB_LEN = 65; // uncompressed P-256 point
+    /** Routing ids and discovery tags rotate on this clock: 15 minutes. */
+    public static final long EPOCH_MS = 15L * 60L * 1000L;
     private static final SecureRandom RND = new SecureRandom();
     private static final byte[] SPKI_PREFIX = {
         0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x02, 0x01,
@@ -44,7 +48,7 @@ public final class Crypto {
         return KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
     }
 
-    /** First 4 bytes of SHA-256(pub): the short address relays use to route. Not secret, not unique-guaranteed. */
+    /** First 4 bytes of SHA-256(pub). Older builds route on this; it never rotates, so it is only kept for them. */
     public static byte[] hash4(byte[] pub) { return Arrays.copyOf(sha256(pub), 4); }
     public static byte[] tag8(byte[] pub) { return Arrays.copyOf(sha256(pub), 8); }
     public static String fingerprint(byte[] pub) { return format8(tag8(pub)); }
@@ -57,7 +61,26 @@ public final class Crypto {
         return s.toString();
     }
 
-    /** Encrypts for recipientPub. Relays see only the 4-byte routing hash and ciphertext. */
+    public static long epoch(long ms) { return Math.floorDiv(ms, EPOCH_MS); }
+
+    private static byte[] epochKey(String label, byte[] pub, long epoch) {
+        ByteBuffer b = ByteBuffer.allocate(label.length() + 8 + pub.length);
+        b.put(label.getBytes(StandardCharsets.UTF_8));
+        b.putLong(epoch);
+        b.put(pub);
+        return sha256(b.array());
+    }
+
+    /** 4-byte routing id for this recipient during this epoch. Different every 15 minutes. */
+    public static byte[] routeId(byte[] pub, long epoch) { return Arrays.copyOf(epochKey("mc-route", pub, epoch), 4); }
+
+    /**
+     * 8-byte pseudonym for this epoch. Only someone who already holds the long-term key can compute
+     * it, so a contact can recognise an announce while everyone else sees a value that changes.
+     */
+    public static byte[] epochTag(byte[] pub, long epoch) { return Arrays.copyOf(epochKey("mc-tag", pub, epoch), 8); }
+
+    /** Encrypts for recipientPub. Relays see only the 4-byte routing id and ciphertext. */
     public static byte[] seal(PrivateKey senderPriv, byte[] senderPub, byte[] recipPub, byte[] plaintext)
             throws GeneralSecurityException {
         KeyPair eph = newKeyPair();

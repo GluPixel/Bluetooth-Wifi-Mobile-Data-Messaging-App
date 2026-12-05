@@ -8,7 +8,10 @@ import android.os.Build
 import android.os.ParcelUuid
 import mesh.Node
 import mesh.Packet
+import mesh.Routes
+import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,11 +26,12 @@ import java.util.concurrent.atomic.AtomicInteger
 @Suppress("DEPRECATION")           // old characteristic APIs work on every Android version we target
 class BleMesh(
     private val context: Context,
-    private val myHash: ByteArray,
-    private val onMessage: (Packet) -> Unit,
+    private val routes: Routes,
+    private val onMessage: (Packet, String) -> Unit,
     private val onStatus: (String) -> Unit,
     private val onLinkUp: () -> Unit = {},
     private val onLinks: (Int) -> Unit = {},
+    private val onSpray: (String, Int) -> Unit = { _, _ -> },
 ) {
     companion object {
         // Changing these makes older app versions invisible to this one, so mixed versions can't garble each other.
@@ -40,7 +44,10 @@ class BleMesh(
         const val WANT_MTU = 502
         const val MAX_FRAME = 499      // negotiated MTU minus 3
         const val MAX_LINKS = 6        // Android allows about 7 simultaneous BLE connections
-        const val COMPANY = 0xFFFF     // manufacturer-data id we use to advertise our short id
+        const val COMPANY = 0xFFFF     // manufacturer-data id: our rotating 16-byte radio id (scan response)
+        const val COMPANY_LEGACY = 0xFFFE // static 4-byte id, only advertised when "visible to older builds" is on
+        const val EPH_ID_LEN = 16
+        const val ROTATE_MS = 15 * 60_000L // new radio id every 15 minutes: no long-term tracking by the advert
         const val SCAN_ON_MS = 3_000L   // scan 3s ...
         const val SCAN_OFF_MS = 15_000L // ... then rest 15s, to save battery on a always-on service
     }
@@ -60,15 +67,36 @@ class BleMesh(
     private val framesOut = AtomicInteger()
     private val framesIn = AtomicInteger()
     @Volatile private var scanGen = 0
+    private val rnd = SecureRandom()
+    @Volatile private var advertId = newAdvertId()
+    @Volatile private var legacyVisible = false
+    private var rotation: java.util.concurrent.ScheduledFuture<*>? = null
+    private val rssi = ConcurrentHashMap<String, Int>()
 
     private val node = Node(
-        myHash, DEFAULT_FRAME,
+        routes, DEFAULT_FRAME,
         Node.Link { peer, frame -> channels[peer]?.enqueue(frame) },
-        Node.Inbox { p -> onMessage(p) },
-    )
+        Node.Inbox { p, from -> onMessage(p, from) },
+    ).also { it.setSprayListener(Node.Spray { packetId, couriers -> onSpray(packetId, couriers) }) }
+
+    private fun newAdvertId(): ByteArray = ByteArray(EPH_ID_LEN).also { rnd.nextBytes(it) }
 
     fun diag(): String =
-        "links ${channels.size} \u00b7 frame $MAX_FRAME (mtu target $WANT_MTU) \u00b7 frames out ${framesOut.get()} in ${framesIn.get()} \u00b7 packets ok ${node.packetsOk} bad ${node.packetsBad}"
+        "links ${channels.size} \u00b7 frame $MAX_FRAME (mtu target $WANT_MTU) \u00b7 frames out ${framesOut.get()} in ${framesIn.get()} \u00b7 packets ok ${node.packetsOk} bad ${node.packetsBad} \u00b7 carrying ${node.stored()} (${node.storedBytes() / 1024} KB)"
+
+    /** Signal strength last seen from the phone on this link; -127 when unknown. */
+    fun rssiFor(link: String): Int = rssi[link.removePrefix("c:").removePrefix("s:")] ?: -127
+
+    /** A verified packet from this key arrived straight from that link (called on the radio thread). */
+    fun learnDirect(pub: ByteArray, link: String) {
+        guarded("direct link") { node.learnDirect(pub, link) }
+    }
+
+    /** Older builds can only find us by the static id, which puts our key on the air. Off by default. */
+    fun setLegacyVisible(v: Boolean) {
+        legacyVisible = v
+        io.execute(Runnable { guarded("advertising") { startAdvertising() } })
+    }
 
     private fun frameFor(mtu: Int) = (mtu - 3).coerceIn(DEFAULT_FRAME, MAX_FRAME)
 
@@ -104,10 +132,12 @@ class BleMesh(
         }
     }
 
-    /** recipient == null means "everyone nearby": announces and the public room are broadcasts. */
-    fun send(recipient: ByteArray?, payload: ByteArray?) {
-        if (payload == null) return
-        io.execute(Runnable { guarded("send") { node.send(recipient, payload) } })
+    /** recipient == null means "everyone nearby": announces and the public room are broadcasts. Returns the packet id. */
+    fun send(recipient: ByteArray?, payload: ByteArray?): String? {
+        if (payload == null) return null
+        val id = ByteArray(Packet.ID_LEN).also { rnd.nextBytes(it) }
+        io.execute(Runnable { guarded("send") { node.send(id, recipient, payload) } })
+        return id.joinToString("") { "%02x".format(it) }
     }
 
     /** Typing/presence: one hop, never stored or replayed. */
@@ -145,17 +175,44 @@ class BleMesh(
                 server?.addService(svc)
             }
         })
-        val adv = a.bluetoothLeAdvertiser
-        if (adv == null) onStatus("this phone can't advertise over BLE") else adv.startAdvertising(
-            AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setConnectable(true).build(),
-            AdvertiseData.Builder().setIncludeDeviceName(false)
-                .addServiceUuid(ParcelUuid(SERVICE)).addManufacturerData(COMPANY, myHash).build(),
-            advCb,
-        )
+        startAdvertising()
+        rotation?.cancel(false)
+        rotation = io.scheduleAtFixedRate(Runnable {
+            guarded("rotate") {
+                advertId = newAdvertId()
+                startAdvertising()
+            }
+        }, ROTATE_MS, ROTATE_MS, TimeUnit.MILLISECONDS)
         scanGen++
         scanCycle(scanGen)
         onStatus("looking for nearby phones")
+    }
+
+    /**
+     * The advert carries only the service id. The 16-byte radio id that decides which side connects
+     * travels in the scan response and changes every 15 minutes, so the advert cannot be used to
+     * follow one phone around. The static 4-byte id older builds expect is added only when the user
+     * turns "visible to older builds" on.
+     */
+    private fun startAdvertising() {
+        val adv = adapter?.bluetoothLeAdvertiser
+        if (adv == null) { onStatus("this phone can't advertise over BLE"); return }
+        try {
+            adv.stopAdvertising(advCb)
+            adv.startAdvertising(
+                AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setConnectable(true).build(),
+                AdvertiseData.Builder().setIncludeDeviceName(false)
+                    .addServiceUuid(ParcelUuid(SERVICE))
+                    .apply { if (legacyVisible) addManufacturerData(COMPANY_LEGACY, routes.identity().hash) }
+                    .build(),
+                AdvertiseData.Builder().setIncludeDeviceName(false)
+                    .addManufacturerData(COMPANY, advertId).build(),
+                advCb,
+            )
+        } catch (t: Throwable) {
+            onStatus("advertising failed: ${t.javaClass.simpleName}")
+        }
     }
 
     /** 3s on / 15s off scan windows: fast enough to meet a walking phone, cheap enough for all-day. */
@@ -181,6 +238,9 @@ class BleMesh(
 
     fun stop() {
         scanGen++
+        rotation?.cancel(false)
+        rotation = null
+        rssi.clear()
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCb)
             adapter?.bluetoothLeAdvertiser?.stopAdvertising(advCb)
@@ -207,6 +267,7 @@ class BleMesh(
             guarded("scan") {
                 val d = r.device
                 val theirs = r.scanRecord?.getManufacturerSpecificData(COMPANY)
+                rssi[d.address] = r.rssi
                 io.execute(Runnable { guarded("connect") { maybeConnect(d, theirs) } })
             }
         }
@@ -223,22 +284,20 @@ class BleMesh(
     private fun maybeConnect(dev: BluetoothDevice, theirs: ByteArray?) {
         val a = dev.address
         if (gatts.containsKey(a) || channels.containsKey("s:$a") || gatts.size >= MAX_LINKS) return
-        if (theirs != null && theirs.size == myHash.size) {
-            val c = compare(myHash, theirs)
-            if (c == 0) return
-            if (c > 0) {
-                // The other phone has the lower id, so IT connects to US (one link per pair, not two).
-                // If nothing has happened after a while, connect ourselves.
-                if (waiting.add(a)) io.schedule(Runnable {
-                    guarded("connect") {
-                        waiting.remove(a)
-                        if (!gatts.containsKey(a) && channels.isEmpty()) connect(dev)
-                    }
-                }, 20, TimeUnit.SECONDS)
-                return
-            }
+        val connectNow = theirs != null && theirs.size == EPH_ID_LEN && compare(advertId, theirs) < 0
+        if (connectNow) {
+            // Our rotating id is the lower one, so this side connects (one link per pair, not two).
+            connect(dev)
+            return
         }
-        connect(dev)
+        // Either the other phone connects to us, or it is an older build that always connects itself.
+        // If nothing has happened after a while and we have no link at all, connect ourselves.
+        if (waiting.add(a)) io.schedule(Runnable {
+            guarded("connect") {
+                waiting.remove(a)
+                if (!gatts.containsKey(a) && channels.isEmpty()) connect(dev)
+            }
+        }, 20, TimeUnit.SECONDS)
     }
 
     private fun connect(dev: BluetoothDevice) {
@@ -359,7 +418,7 @@ class BleMesh(
         val id = "c:$a"
         channels.remove(id)?.dead = true
         node.neighborDown(id)
-        gatts.remove(a); clientMtu.remove(a); discovering.remove(a)
+        gatts.remove(a); clientMtu.remove(a); discovering.remove(a); rssi.remove(a)
         onLinks(channels.size)
         onStatus("a phone disconnected")
         g.close()
