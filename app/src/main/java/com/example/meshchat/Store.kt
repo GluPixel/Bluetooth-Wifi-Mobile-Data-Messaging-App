@@ -26,6 +26,11 @@ class Msg(
     val status: String = "",
     val hops: Int = -1,
     val couriers: Int = 0,
+    val mediaId: String = "",
+    val mediaKind: Int = 0,
+    val mediaPath: String = "",
+    val mediaDuration: Int = 0,
+    val mediaSize: Int = 0,
 )
 
 /** A private message waiting for a link or for the peer to come near again. */
@@ -56,9 +61,9 @@ class ConvPrefs(
 )
 
 /** Saves chat history, reactions, replies, contacts, per-conversation flags and the retry outbox. */
-class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 6) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", null, 7) {
     private val cols =
-        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status, hops, couriers"
+        "_id, conv, mine, ts, text, priv, mid, delivered, author, afp, reply_to_id, reply_to_author, reply_to_text, reactions, status, hops, couriers, media_id, media_kind, media_path, media_duration, media_size"
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -68,7 +73,8 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 "mid TEXT, delivered INTEGER DEFAULT 0, author TEXT, afp TEXT, " +
                 "reply_to_id TEXT DEFAULT '', reply_to_author TEXT DEFAULT '', reply_to_text TEXT DEFAULT '', " +
                 "reactions TEXT DEFAULT '', read INTEGER DEFAULT 1, status TEXT DEFAULT '', hops INTEGER DEFAULT -1, " +
-                "couriers INTEGER DEFAULT 0)"
+                "couriers INTEGER DEFAULT 0, media_id TEXT DEFAULT '', media_kind INTEGER DEFAULT 0, " +
+                "media_path TEXT DEFAULT '', media_duration INTEGER DEFAULT 0, media_size INTEGER DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_conv ON msgs(conv)")
         db.execSQL("CREATE INDEX IF NOT EXISTS msgs_mid ON msgs(mid)")
@@ -134,6 +140,17 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 try { db.execSQL(ddl) } catch (_: Exception) {}
             }
         }
+        if (oldVersion < 7) {
+            for (ddl in listOf(
+                "ALTER TABLE msgs ADD COLUMN media_id TEXT DEFAULT ''",
+                "ALTER TABLE msgs ADD COLUMN media_kind INTEGER DEFAULT 0",
+                "ALTER TABLE msgs ADD COLUMN media_path TEXT DEFAULT ''",
+                "ALTER TABLE msgs ADD COLUMN media_duration INTEGER DEFAULT 0",
+                "ALTER TABLE msgs ADD COLUMN media_size INTEGER DEFAULT 0",
+            )) {
+                try { db.execSQL(ddl) } catch (_: Exception) {}
+            }
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -160,6 +177,11 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 status = if (c.isNull(14)) "" else (c.getString(14) ?: ""),
                 hops = if (c.isNull(15)) -1 else c.getInt(15),
                 couriers = if (c.isNull(16)) 0 else c.getInt(16),
+                mediaId = if (c.isNull(17)) "" else (c.getString(17) ?: ""),
+                mediaKind = if (c.isNull(18)) 0 else c.getInt(18),
+                mediaPath = if (c.isNull(19)) "" else (c.getString(19) ?: ""),
+                mediaDuration = if (c.isNull(20)) 0 else c.getInt(20),
+                mediaSize = if (c.isNull(21)) 0 else c.getInt(21),
             )
         } catch (_: Exception) {
             null
@@ -181,6 +203,11 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
         replyToText: String = "",
         status: String = "",
         hops: Int = -1,
+        mediaId: String = "",
+        mediaKind: Int = 0,
+        mediaPath: String = "",
+        mediaDuration: Int = 0,
+        mediaSize: Int = 0,
     ): Long {
         return try {
             val v = ContentValues().apply {
@@ -199,6 +226,11 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "mesh.db", 
                 put("read", if (read) 1 else 0)
                 put("status", status)
                 put("hops", hops)
+                put("media_id", mediaId)
+                put("media_kind", mediaKind)
+                put("media_path", mediaPath)
+                put("media_duration", mediaDuration)
+                put("media_size", mediaSize)
             }
             writableDatabase.insert("msgs", null, v)
         } catch (_: Exception) {

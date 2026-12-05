@@ -427,3 +427,28 @@ class PlaneView(context: Context, tint: Int) : View(context) {
         canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint })
     }
 }
+
+/** Voice waveform bars for the voice-message button and voice bubbles. */
+class VoiceWavesView(context: Context, tint: Int) : View(context) {
+    var tint: Int = tint
+        set(v) { field = v; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = (w * 0.12f).coerceAtLeast(2f)
+        }
+        val heights = floatArrayOf(0.32f, 0.64f, 0.90f, 0.56f, 0.36f)
+        val step = w / (heights.size + 1)
+        for (i in heights.indices) {
+            val x = step * (i + 1)
+            val bh = h * heights[i]
+            val top = (h - bh) / 2f
+            canvas.drawLine(x, top, x, top + bh, paint)
+        }
+    }
+}

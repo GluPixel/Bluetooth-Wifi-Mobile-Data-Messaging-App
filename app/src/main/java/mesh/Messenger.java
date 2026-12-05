@@ -87,6 +87,13 @@ public final class Messenger {
 
         /** A first-contact message was answered: that short-lived key now belongs to this contact. */
         default void onPaired(String provisionalFp, Peer contact) {}
+
+        /**
+         * One chunk of a voice note or video clip. Media arrives as several sealed chunks; the app
+         * reassembles them by mediaId and only then writes a message row. index is 0-based.
+         */
+        default void onMedia(Peer from, String mediaId, int mediaKind, int durationMs,
+                             int total, int index, String mime, byte[] data, String msgId) {}
     }
 
     private static final byte T_ANNOUNCE = 1;
@@ -103,6 +110,11 @@ public final class Messenger {
     private static final byte KIND_HELLO_ACK = 5;
     private static final byte KIND_PROFILE = 6;
     private static final byte KIND_HELLO = 7;
+    /** Voice/video chunk. Private only: media is never flooded to the public room. */
+    private static final byte KIND_MEDIA = 8;
+    public static final int MEDIA_VOICE = 1, MEDIA_VIDEO = 2, MEDIA_GIF = 3;
+    /** Largest media chunk carried in one sealed inner message. */
+    public static final int MEDIA_CHUNK = 800;
 
     /** Version byte of the signed envelope that keeps keys and names off the air. */
     private static final byte VER = 2;
@@ -274,6 +286,41 @@ public final class Messenger {
         byte[] b = new byte[8];
         rng.nextBytes(b);
         return hex(b);
+    }
+
+    /**
+     * Seals one chunk of a voice note or video clip for a peer. Every chunk is its own mesh bundle,
+     * so a lost frame is retried by the relay layer like any other message. The last chunk's id is
+     * the one that earns the arrival tick.
+     */
+    public synchronized String sendMediaChunk(Peer to, byte[] mediaId, int mediaKind, int durationMs,
+                                              int total, int index, String mime, byte[] data) {
+        if (to == null || to.pub == null || to.provisional) return null;
+        if (mediaId == null || mediaId.length != 8 || data == null) return null;
+        if (mediaKind < MEDIA_VOICE || mediaKind > MEDIA_GIF || total < 1 || total > 8192
+                || index < 0 || index >= total) return null;
+        byte[] mid = new byte[8];
+        rng.nextBytes(mid);
+        byte[] mb = (mime == null ? "" : mime).getBytes(StandardCharsets.US_ASCII);
+        if (mb.length > 24) mb = Arrays.copyOf(mb, 24);
+        ByteBuffer inner = ByteBuffer.allocate(8 + 1 + 8 + 1 + 4 + 2 + 2 + 1 + mb.length + data.length);
+        inner.put(mid);
+        inner.put(KIND_MEDIA);
+        inner.put(mediaId);
+        inner.put((byte) mediaKind);
+        inner.putInt(durationMs);
+        inner.putShort((short) total);
+        inner.putShort((short) index);
+        inner.put((byte) mb.length);
+        inner.put(mb);
+        inner.put(data);
+        String pid = sealAndSend(to, inner.array());
+        if (pid == null) return null;
+        String msgId = hex(mid);
+        packetOfMsg.put(msgId, pid);
+        msgOfPacket.put(pid, msgId);
+        if (index == total - 1) hops.put(hex(mediaId), relayCount());
+        return msgId;
     }
 
     public synchronized String midForPacket(String packetId) {
@@ -689,6 +736,33 @@ public final class Messenger {
         }
         if (kind == KIND_PROFILE) {
             applyProfile(senderPeer, parseProfile(plain, 9));
+            return;
+        }
+        if (kind == KIND_MEDIA) {
+            if (usedEph != null) return; // media needs a paired identity
+            int fixed = 8 + 1 + 8 + 1 + 4 + 2 + 2 + 1;
+            if (plain.length < fixed) return;
+            ByteBuffer mb = ByteBuffer.wrap(plain);
+            mb.position(9);
+            byte[] mediaId = new byte[8];
+            mb.get(mediaId);
+            int mKind = mb.get() & 0xFF;
+            int mDur = mb.getInt();
+            int mTotal = mb.getShort() & 0xFFFF;
+            int mIdx = mb.getShort() & 0xFFFF;
+            int mLen = mb.get() & 0xFF;
+            if (mb.remaining() < mLen) return;
+            byte[] mimeB = new byte[mLen];
+            mb.get(mimeB);
+            byte[] data = new byte[mb.remaining()];
+            mb.get(data);
+            if (mKind < MEDIA_VOICE || mKind > MEDIA_GIF || mTotal < 1 || mIdx >= mTotal) return;
+            if (listener != null) {
+                listener.onMedia(senderPeer, hex(mediaId), mKind, mDur, mTotal, mIdx,
+                        new String(mimeB, StandardCharsets.US_ASCII), data, msgId);
+            }
+            // One receipt for the whole clip, not one per chunk: it lands when the last chunk does.
+            if (mIdx == mTotal - 1) sendDeliveredAck(senderPeer, midBytes);
             return;
         }
 

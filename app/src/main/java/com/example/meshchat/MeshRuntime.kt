@@ -4,9 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +18,7 @@ import mesh.Crypto
 import mesh.Identity
 import mesh.Messenger
 import mesh.Routes
+import java.io.File
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -61,8 +65,29 @@ object MeshRuntime {
     private val packetToMid = ConcurrentHashMap<String, String>()
     private val earlyCouriers = ConcurrentHashMap<String, Int>()
     private val rekeyed = ConcurrentHashMap<String, String>()
+    private val mediaParts = ConcurrentHashMap<String, MediaAssembly>()
     private val rnd = SecureRandom()
     @Volatile private var legacyVisible = false
+    private var btReceiverRegistered = false
+
+    private class MediaAssembly(val total: Int, val kind: Int, val durationMs: Int, val mime: String, val chunks: Array<ByteArray?>)
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_ON) {
+                addDiag("Bluetooth turned on")
+                ble?.ensureStarted()
+                handler.postDelayed({ try { messenger?.announce() } catch (_: Throwable) {} }, 1_000)
+                ui?.invoke()
+            } else if (state == BluetoothAdapter.STATE_OFF) {
+                addDiag("Bluetooth turned off")
+                ble?.stop()
+                ui?.invoke()
+            }
+        }
+    }
 
     @Volatile var ui: (() -> Unit)? = null
     @Volatile var openConv: String? = null
@@ -109,7 +134,27 @@ object MeshRuntime {
         savedFps.addAll(store.savedFingerprints())
         legacyVisible = prefs.getBoolean("legacy_visible", false)
         store.outboxPurge(System.currentTimeMillis() - 3_600_000L)
+        if (!btReceiverRegistered) {
+            try {
+                appCtx.registerReceiver(btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+                btReceiverRegistered = true
+            } catch (_: Throwable) {}
+        }
         inited = true
+    }
+
+    fun ensureRadio() {
+        if (running && bluetoothEnabled()) ble?.ensureStarted()
+    }
+
+    fun setForeground(fg: Boolean) {
+        ble?.setForeground(fg)
+    }
+
+    fun rescan() {
+        if (!running) return
+        ble?.rescanNow()
+        try { messenger?.announce() } catch (_: Throwable) {}
     }
 
     private val diagLines = ArrayDeque<String>()
@@ -440,6 +485,72 @@ object MeshRuntime {
                     if (openConv == provisionalFp) openConv = contact.fingerprint
                     ui?.invoke()
                 }
+
+                override fun onMedia(
+                    from: Messenger.Peer,
+                    mediaId: String,
+                    mediaKind: Int,
+                    durationMs: Int,
+                    total: Int,
+                    index: Int,
+                    mime: String,
+                    data: ByteArray,
+                    msgId: String?,
+                ) {
+                    if (total <= 0 || index < 0 || index >= total) return
+                    val asm = mediaParts.getOrPut(mediaId) {
+                        MediaAssembly(total, mediaKind, durationMs, mime, arrayOfNulls(total))
+                    }
+                    var assembled: ByteArray? = null
+                    synchronized(asm) {
+                        if (index < asm.chunks.size && asm.chunks[index] == null) {
+                            asm.chunks[index] = data
+                        }
+                        if (asm.chunks.all { it != null }) {
+                            val totalBytes = asm.chunks.sumOf { it!!.size }
+                            val out = ByteArray(totalBytes)
+                            var pos = 0
+                            for (c in asm.chunks) {
+                                System.arraycopy(c!!, 0, out, pos, c.size)
+                                pos += c.size
+                            }
+                            assembled = out
+                        }
+                    }
+                    val full = assembled ?: return
+                    mediaParts.remove(mediaId)
+                    val dir = File(appCtx.filesDir, "media").apply { mkdirs() }
+                    val ext = when {
+                        mime.contains("gif") -> "gif"
+                        mime.contains("png") -> "png"
+                        mime.contains("webp") -> "webp"
+                        mediaKind == Messenger.MEDIA_VOICE -> "m4a"
+                        mediaKind == Messenger.MEDIA_VIDEO -> "mp4"
+                        else -> "jpg"
+                    }
+                    val file = File(dir, "$mediaId.$ext")
+                    try { file.writeBytes(full) } catch (_: Throwable) { return }
+                    val label = when (mediaKind) {
+                        Messenger.MEDIA_VOICE -> "Voice message (${maxOf(1, durationMs / 1000)}s)"
+                        Messenger.MEDIA_VIDEO -> "Video (${full.size / 1024} KB)"
+                        else -> if (ext == "gif") "GIF" else "Photo"
+                    }
+                    val conv = from.fingerprint
+                    val visible = ui != null && openConv == conv
+                    store.savePeer(from, relay = relayLabel(from))
+                    val hops = messenger?.hopsFor(mediaId) ?: -1
+                    store.addMsg(
+                        conv, false, System.currentTimeMillis(), label, true, msgId,
+                        from.name, from.fingerprint, visible,
+                        hops = hops,
+                        mediaId = mediaId, mediaKind = mediaKind, mediaPath = file.absolutePath,
+                        mediaDuration = durationMs, mediaSize = full.size,
+                    )
+                    if (ui == null && !store.convPrefs(conv).muted) {
+                        notifyMsg(conv, from.name, label)
+                    }
+                    ui?.invoke()
+                }
             },
         )
         m.restorePeers(cached)
@@ -495,6 +606,68 @@ object MeshRuntime {
     }
 
     private fun randomMid(): String = ByteArray(8).also { rnd.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+
+    fun sendMedia(
+        fp: String,
+        mediaKind: Int,
+        mime: String,
+        bytes: ByteArray,
+        durationMs: Int = 0,
+    ): Pair<Boolean, String> {
+        if (!inited) return false to "App not ready"
+        if (fp == "public") return false to "Voice, video and GIFs work in private chats only"
+        if (bytes.isEmpty()) return false to "File is empty"
+        if (bytes.size > 512 * 1024) return false to "Keep media under 512 KB for Bluetooth mesh"
+        val m = messenger ?: return false to "Mesh is off"
+        val p = m.peers().firstOrNull { it.fingerprint == fp }
+            ?: return false to "Phone not in range yet"
+        if (p.provisional) return false to "Say hi first to pair keys before sending media"
+
+        val mediaIdBytes = ByteArray(8).also { rnd.nextBytes(it) }
+        val mediaIdHex = hex(mediaIdBytes)
+        val dir = File(appCtx.filesDir, "media").apply { mkdirs() }
+        val ext = when {
+            mime.contains("gif") -> "gif"
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            mediaKind == Messenger.MEDIA_VOICE -> "m4a"
+            mediaKind == Messenger.MEDIA_VIDEO -> "mp4"
+            else -> "jpg"
+        }
+        val file = File(dir, "$mediaIdHex.$ext")
+        try { file.writeBytes(bytes) } catch (_: Throwable) { return false to "Couldn't save local copy" }
+
+        val label = when (mediaKind) {
+            Messenger.MEDIA_VOICE -> "Voice message (${maxOf(1, durationMs / 1000)}s)"
+            Messenger.MEDIA_VIDEO -> "Video (${bytes.size / 1024} KB)"
+            else -> if (ext == "gif") "GIF" else "Photo"
+        }
+        val chunkSize = Messenger.MEDIA_CHUNK
+        val total = (bytes.size + chunkSize - 1) / chunkSize
+        var lastMid: String? = null
+        for (i in 0 until total) {
+            val fromIdx = i * chunkSize
+            val toIdx = minOf(bytes.size, fromIdx + chunkSize)
+            val slice = bytes.copyOfRange(fromIdx, toIdx)
+            val mid = m.sendMediaChunk(p, mediaIdBytes, mediaKind, durationMs, total, i, mime, slice)
+            if (mid == null) {
+                return false to "Couldn't send over mesh"
+            }
+            if (i == total - 1) lastMid = mid
+        }
+        val row = store.addMsg(
+            fp, true, System.currentTimeMillis(), label, true, lastMid, name, fingerprint(), true,
+            status = "sent",
+            mediaId = mediaIdHex, mediaKind = mediaKind, mediaPath = file.absolutePath,
+            mediaDuration = durationMs, mediaSize = bytes.size,
+        )
+        if (row > 0 && lastMid != null) {
+            trackPacket(m.packetFor(lastMid), lastMid)
+        }
+        stopTyping(fp)
+        ui?.invoke()
+        return true to "Sent"
+    }
 
     fun sendPublic(text: String, replyTo: Msg? = null): Boolean {
         val m = messenger ?: return false

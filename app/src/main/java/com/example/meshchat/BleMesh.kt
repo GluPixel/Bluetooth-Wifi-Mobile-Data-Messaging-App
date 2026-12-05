@@ -67,6 +67,9 @@ class BleMesh(
     private val framesOut = AtomicInteger()
     private val framesIn = AtomicInteger()
     @Volatile private var scanGen = 0
+    @Volatile private var radioStarted = false
+    @Volatile private var foreground = true
+    @Volatile private var useUnfilteredScan = false
     private val rnd = SecureRandom()
     @Volatile private var advertId = newAdvertId()
     @Volatile private var legacyVisible = false
@@ -154,38 +157,62 @@ class BleMesh(
         }
     }
 
-    private fun startRadio() {
-        val a = adapter
-        if (a == null || !a.isEnabled) { onStatus("Bluetooth is off"); return }
+    fun ensureStarted() {
+        if (!radioStarted) start()
+    }
+
+    fun setForeground(fg: Boolean) {
+        if (foreground == fg) return
+        foreground = fg
+        if (radioStarted && fg) rescanNow()
+    }
+
+    fun rescanNow() {
+        if (!radioStarted) { start(); return }
         io.execute(Runnable {
-            guarded("gatt server") {
-                server = manager.openGattServer(context, serverCb)
-                val ch = BluetoothGattCharacteristic(
-                    CHAR,
-                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
-                        BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-                    BluetoothGattCharacteristic.PERMISSION_WRITE,
-                )
-                ch.addDescriptor(
-                    BluetoothGattDescriptor(CCCD, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)
-                )
-                serverChar = ch
-                val svc = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-                svc.addCharacteristic(ch)
-                server?.addService(svc)
+            guarded("rescan") {
+                scanGen++
+                scanCycle(scanGen)
             }
         })
-        startAdvertising()
-        rotation?.cancel(false)
-        rotation = io.scheduleAtFixedRate(Runnable {
-            guarded("rotate") {
-                advertId = newAdvertId()
+    }
+
+    private fun startRadio() {
+        val a = adapter
+        if (a == null || !a.isEnabled) { radioStarted = false; onStatus("Bluetooth is off"); return }
+        if (radioStarted) return
+        radioStarted = true
+        io.execute(Runnable {
+            guarded("gatt server") {
+                if (server == null) {
+                    server = manager.openGattServer(context, serverCb)
+                    val ch = BluetoothGattCharacteristic(
+                        CHAR,
+                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                        BluetoothGattCharacteristic.PERMISSION_WRITE,
+                    )
+                    ch.addDescriptor(
+                        BluetoothGattDescriptor(CCCD, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)
+                    )
+                    serverChar = ch
+                    val svc = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+                    svc.addCharacteristic(ch)
+                    server?.addService(svc)
+                }
                 startAdvertising()
+                rotation?.cancel(false)
+                rotation = io.scheduleAtFixedRate(Runnable {
+                    guarded("rotate") {
+                        advertId = newAdvertId()
+                        startAdvertising()
+                    }
+                }, ROTATE_MS, ROTATE_MS, TimeUnit.MILLISECONDS)
+                scanGen++
+                scanCycle(scanGen)
+                onStatus("looking for nearby phones")
             }
-        }, ROTATE_MS, ROTATE_MS, TimeUnit.MILLISECONDS)
-        scanGen++
-        scanCycle(scanGen)
-        onStatus("looking for nearby phones")
+        })
     }
 
     /**
@@ -215,28 +242,40 @@ class BleMesh(
         }
     }
 
-    /** 3s on / 15s off scan windows: fast enough to meet a walking phone, cheap enough for all-day. */
+    /** 5s on / 4s off when the app is open, 3s on / 15s off in the background. */
     private fun scanCycle(gen: Int) {
-        if (gen != scanGen) return
+        if (gen != scanGen || !radioStarted) return
         val a = adapter ?: return
+        if (!a.isEnabled) { radioStarted = false; onStatus("Bluetooth is off"); return }
+        val onMs = if (foreground) 5_000L else SCAN_ON_MS
+        val offMs = if (foreground) 4_000L else SCAN_OFF_MS
         try {
-            a.bluetoothLeScanner?.startScan(
-                listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()),
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-                scanCb,
-            )
-        } catch (_: Throwable) {
+            val scanner = a.bluetoothLeScanner
+            if (scanner == null) {
+                onStatus("this phone can't scan over BLE")
+            } else {
+                try { scanner.stopScan(scanCb) } catch (_: Throwable) {}
+                val filters = if (useUnfilteredScan) null else listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build())
+                scanner.startScan(
+                    filters,
+                    ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                    scanCb,
+                )
+            }
+        } catch (t: Throwable) {
+            onStatus("scan start failed: ${t.javaClass.simpleName}")
         }
         io.schedule(Runnable {
             guarded("scan stop") {
                 if (gen != scanGen) return@guarded
                 try { a.bluetoothLeScanner?.stopScan(scanCb) } catch (_: Throwable) {}
             }
-        }, SCAN_ON_MS, TimeUnit.MILLISECONDS)
-        io.schedule(Runnable { guarded("scan cycle") { scanCycle(gen) } }, SCAN_ON_MS + SCAN_OFF_MS, TimeUnit.MILLISECONDS)
+        }, onMs, TimeUnit.MILLISECONDS)
+        io.schedule(Runnable { guarded("scan cycle") { scanCycle(gen) } }, onMs + offMs, TimeUnit.MILLISECONDS)
     }
 
     fun stop() {
+        radioStarted = false
         scanGen++
         rotation?.cancel(false)
         rotation = null
@@ -264,12 +303,36 @@ class BleMesh(
     }
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, r: ScanResult) {
+            handleScanResult(r)
+        }
+
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            for (r in results) handleScanResult(r)
+        }
+
+        override fun onScanFailed(errorCode: Int) {
             guarded("scan") {
-                val d = r.device
-                val theirs = r.scanRecord?.getManufacturerSpecificData(COMPANY)
-                rssi[d.address] = r.rssi
-                io.execute(Runnable { guarded("connect") { maybeConnect(d, theirs) } })
+                onStatus("scan failed ($errorCode)")
+                if (!useUnfilteredScan && (errorCode == SCAN_FAILED_FEATURE_UNSUPPORTED || errorCode == SCAN_FAILED_INTERNAL_ERROR)) {
+                    useUnfilteredScan = true
+                    rescanNow()
+                }
             }
+        }
+    }
+
+    private fun handleScanResult(r: ScanResult) {
+        guarded("scan") {
+            val rec = r.scanRecord
+            if (useUnfilteredScan) {
+                val hasSvc = rec?.serviceUuids?.any { it.uuid == SERVICE } == true
+                val hasComp = rec?.getManufacturerSpecificData(COMPANY) != null || rec?.getManufacturerSpecificData(COMPANY_LEGACY) != null
+                if (!hasSvc && !hasComp) return@guarded
+            }
+            val d = r.device
+            val theirs = rec?.getManufacturerSpecificData(COMPANY)
+            rssi[d.address] = r.rssi
+            io.execute(Runnable { guarded("connect") { maybeConnect(d, theirs) } })
         }
     }
 
@@ -290,14 +353,16 @@ class BleMesh(
             connect(dev)
             return
         }
-        // Either the other phone connects to us, or it is an older build that always connects itself.
-        // If nothing has happened after a while and we have no link at all, connect ourselves.
+        // Either the other phone connects to us, or the scan response hasn't arrived yet.
+        // If no link to this phone exists after 6 seconds, connect ourselves.
         if (waiting.add(a)) io.schedule(Runnable {
             guarded("connect") {
                 waiting.remove(a)
-                if (!gatts.containsKey(a) && channels.isEmpty()) connect(dev)
+                if (!gatts.containsKey(a) && !channels.containsKey("s:$a") && !channels.containsKey("c:$a") && gatts.size < MAX_LINKS) {
+                    connect(dev)
+                }
             }
-        }, 20, TimeUnit.SECONDS)
+        }, 6, TimeUnit.SECONDS)
     }
 
     private fun connect(dev: BluetoothDevice) {

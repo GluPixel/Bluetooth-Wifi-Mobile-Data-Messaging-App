@@ -10,13 +10,21 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Typeface
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.ColorDrawable
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter
@@ -27,7 +35,14 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputContentInfo
 import android.widget.*
+import mesh.Messenger
+import java.io.ByteArrayOutputStream
+import java.io.File
 
 /** Every screen is built in code from plain Android views, to the UI Designer's spec. */
 class MainActivity : Activity() {
@@ -57,6 +72,9 @@ class MainActivity : Activity() {
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
     private val NEARBY_MS = 180_000L
+    private var pendingMediaConv: String = ""
+    private var activePlayer: MediaPlayer? = null
+    private var activeVoicePath: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -158,6 +176,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         MeshRuntime.ui = { runOnUiThread { try { screen?.refresh() } catch (_: Throwable) {} } }
+        MeshRuntime.ensureRadio()
+        MeshRuntime.setForeground(true)
         try { screen?.refresh() } catch (_: Throwable) {}
         handler.postDelayed(ticker, 20_000)
     }
@@ -165,6 +185,10 @@ class MainActivity : Activity() {
     override fun onPause() {
         MeshRuntime.ui = null
         MeshRuntime.openConv = null
+        MeshRuntime.setForeground(false)
+        try { activePlayer?.stop(); activePlayer?.release() } catch (_: Throwable) {}
+        activePlayer = null
+        activeVoicePath = ""
         handler.removeCallbacks(ticker)
         super.onPause()
     }
@@ -178,15 +202,101 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
-        if (requestCode == 7 && resultCode == RESULT_OK && uri != null) {
+        if (resultCode != RESULT_OK || uri == null) return
+        if (requestCode == 7) {
             val bytes = Ui.avatarFromUri(this, uri)
             if (bytes != null) MeshRuntime.setProfile(MeshRuntime.name, bytes)
             else Toast.makeText(this, "Couldn't read that photo", Toast.LENGTH_SHORT).show()
             try { screen?.refresh() } catch (_: Throwable) {}
+            return
+        }
+        if (requestCode == 8 && pendingMediaConv.isNotEmpty()) {
+            sendPickedImageOrGif(pendingMediaConv, uri)
+            return
+        }
+        if (requestCode == 9 && pendingMediaConv.isNotEmpty()) {
+            sendPickedVideo(pendingMediaConv, uri)
+            return
+        }
+    }
+
+    private fun sendPickedImageOrGif(conv: String, uri: Uri) {
+        val mime = contentResolver.getType(uri) ?: "image/jpeg"
+        val raw = readUriBytes(uri, 512 * 1024)
+        val bytes = if (raw != null) {
+            raw
+        } else if (!mime.contains("gif")) {
+            compressImageUri(uri, 480 * 1024)
+        } else {
+            null
+        }
+        if (bytes == null) {
+            Toast.makeText(this, "GIF or photo must be under 512 KB for Bluetooth", Toast.LENGTH_LONG).show()
+            return
+        }
+        val (ok, msg) = MeshRuntime.sendMedia(conv, Messenger.MEDIA_GIF, mime, bytes)
+        if (!ok) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendPickedVideo(conv: String, uri: Uri) {
+        val mime = contentResolver.getType(uri) ?: "video/mp4"
+        val bytes = readUriBytes(uri, 512 * 1024)
+        if (bytes == null) {
+            Toast.makeText(this, "Video must be under 512 KB for Bluetooth (try a short clip)", Toast.LENGTH_LONG).show()
+            return
+        }
+        val (ok, msg) = MeshRuntime.sendMedia(conv, Messenger.MEDIA_VIDEO, mime, bytes)
+        if (!ok) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun readUriBytes(uri: Uri, maxBytes: Int): ByteArray? {
+        return try {
+            contentResolver.openInputStream(uri)?.use { inp ->
+                val buf = ByteArrayOutputStream()
+                val tmp = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val n = inp.read(tmp)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    buf.write(tmp, 0, n)
+                }
+                buf.toByteArray()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun compressImageUri(uri: Uri, maxBytes: Int): ByteArray? {
+        return try {
+            val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
+            val scale = minOf(1f, 720f / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
+            } else bmp
+            for (q in intArrayOf(82, 65, 50, 35)) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, q, out)
+                if (out.size() <= maxBytes) return out.toByteArray()
+            }
+            null
+        } catch (_: Throwable) {
+            null
         }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+        if (code == 101) {
+            val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            Toast.makeText(
+                this,
+                if (granted) "Tap the voice waves button to record" else "Microphone permission is needed for voice messages",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
         if (hasBluetoothPermissions()) {
             startMesh()
             stack.clear()
@@ -791,7 +901,22 @@ class MainActivity : Activity() {
         private val list = ListView(ctx)
         private val replyBar = LinearLayout(ctx)
         private val replyLabelTv = label("", 14f, pal.sub)
-        private val input = EditText(ctx)
+        private val input = object : EditText(ctx) {
+            override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+                val ic = super.onCreateInputConnection(outAttrs) ?: return null
+                outAttrs.contentMimeTypes = arrayOf("image/gif", "image/png", "image/jpeg", "image/webp")
+                return object : InputConnectionWrapper(ic, true) {
+                    override fun commitContent(info: InputContentInfo, flags: Int, opts: Bundle?): Boolean {
+                        if (Build.VERSION.SDK_INT >= 25 && (flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0) {
+                            try { info.requestPermission() } catch (_: Throwable) { return false }
+                        }
+                        val uri = info.contentUri
+                        runOnUiThread { sendPickedImageOrGif(conv, uri) }
+                        return true
+                    }
+                }
+            }
+        }
         private val typingTv = label("", 12f, pal.sub).apply {
             setPadding(dp(16), 0, dp(16), 0)
             gravity = Gravity.CENTER_VERTICAL
@@ -811,6 +936,30 @@ class MainActivity : Activity() {
             contentDescription = "Send"
             addView(plane, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
             setOnClickListener { doSend() }
+        }
+        private val waves = VoiceWavesView(ctx, pal.text)
+        private val voiceBtn = FrameLayout(ctx).apply {
+            background = Ui.oval(pal.surfaceHigh)
+            contentDescription = "Voice message"
+            addView(waves, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            setOnClickListener { toggleVoiceRecord() }
+        }
+        private val attachBtn = FrameLayout(ctx).apply {
+            background = Ui.oval(pal.surfaceHigh)
+            contentDescription = "Attach"
+            addView(label("+", 22f, pal.text, true).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER))
+            setOnClickListener { showAttachSheet() }
+        }
+        private var recorder: MediaRecorder? = null
+        private var recordFile: File? = null
+        private var recordStartMs = 0L
+        private val recordTick = object : Runnable {
+            override fun run() {
+                if (recorder == null) return
+                val sec = ((System.currentTimeMillis() - recordStartMs) / 1000L).toInt()
+                input.hint = "Recording 0:%02d\u2026 tap waves to send".format(sec)
+                handler.postDelayed(this, 500)
+            }
         }
 
         private val listAdapter = object : BaseAdapter() {
@@ -913,7 +1062,9 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(pal.bar)
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                addView(input, lp(0, dp(40), 1f, 0, 0, dp(8), 0))
+                addView(attachBtn, lp(dp(38), dp(38), 0f, 0, 0, dp(6), 0))
+                addView(input, lp(0, dp(40), 1f, 0, 0, dp(6), 0))
+                addView(voiceBtn, lp(dp(38), dp(38), 0f, 0, 0, dp(6), 0))
                 addView(sendBtn, lp(dp(40), dp(40)))
             }
 
@@ -929,6 +1080,154 @@ class MainActivity : Activity() {
                 addView(divider())
                 addView(inputRow)
             }
+        }
+
+        private fun showAttachSheet() {
+            if (isPublic) {
+                Toast.makeText(ctx, "GIFs, videos and voice messages work in private chats", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val options = arrayOf("Photo or GIF", "Choose video", "Record short video")
+            AlertDialog.Builder(ctx)
+                .setTitle("Send media over mesh")
+                .setItems(options) { _, which ->
+                    pendingMediaConv = conv
+                    when (which) {
+                        0 -> {
+                            val i = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                type = "image/*"
+                                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/gif", "image/jpeg", "image/png", "image/webp"))
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                            }
+                            try { startActivityForResult(Intent.createChooser(i, "Pick GIF or photo"), 8) } catch (_: Throwable) {}
+                        }
+                        1 -> {
+                            val i = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                type = "video/*"
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                            }
+                            try { startActivityForResult(Intent.createChooser(i, "Pick video"), 9) } catch (_: Throwable) {}
+                        }
+                        else -> {
+                            val i = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
+                                putExtra(MediaStore.EXTRA_DURATION_LIMIT, 12)
+                                putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 0)
+                            }
+                            try { startActivityForResult(i, 9) } catch (_: Throwable) {
+                                Toast.makeText(ctx, "No camera app available", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+                .show()
+        }
+
+        @Suppress("DEPRECATION")
+        private fun toggleVoiceRecord() {
+            if (isPublic) {
+                Toast.makeText(ctx, "Voice messages work in private chats", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val active = recorder
+            if (active != null) {
+                handler.removeCallbacks(recordTick)
+                recorder = null
+                voiceBtn.background = Ui.oval(pal.surfaceHigh)
+                waves.tint = pal.text
+                input.hint = "Message"
+                val durMs = (System.currentTimeMillis() - recordStartMs).toInt().coerceAtLeast(1)
+                val f = recordFile
+                recordFile = null
+                try { active.stop() } catch (_: Throwable) {}
+                try { active.release() } catch (_: Throwable) {}
+                if (f != null && f.exists() && durMs >= 600) {
+                    val bytes = try { f.readBytes() } catch (_: Throwable) { ByteArray(0) }
+                    f.delete()
+                    if (bytes.isNotEmpty()) {
+                        val (ok, msg) = MeshRuntime.sendMedia(conv, Messenger.MEDIA_VOICE, "audio/mp4", bytes, durMs)
+                        if (!ok) Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    f?.delete()
+                    Toast.makeText(ctx, "Hold/record at least 1 second", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+                return
+            }
+            val out = File(cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+            val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else MediaRecorder()
+            try {
+                mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+                mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                mr.setAudioSamplingRate(16_000)
+                mr.setAudioEncodingBitRate(16_000)
+                mr.setOutputFile(out.absolutePath)
+                mr.prepare()
+                mr.start()
+                recorder = mr
+                recordFile = out
+                recordStartMs = System.currentTimeMillis()
+                voiceBtn.background = Ui.oval(pal.err)
+                waves.tint = pal.mineText
+                recordTick.run()
+            } catch (_: Throwable) {
+                try { mr.release() } catch (_: Throwable) {}
+                out.delete()
+                Toast.makeText(ctx, "Couldn't start microphone", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        private fun togglePlayVoice(path: String) {
+            if (activeVoicePath == path && activePlayer?.isPlaying == true) {
+                try { activePlayer?.stop(); activePlayer?.release() } catch (_: Throwable) {}
+                activePlayer = null
+                activeVoicePath = ""
+                refresh()
+                return
+            }
+            try { activePlayer?.stop(); activePlayer?.release() } catch (_: Throwable) {}
+            activePlayer = null
+            activeVoicePath = ""
+            val f = File(path)
+            if (!f.exists()) { Toast.makeText(ctx, "Audio file missing", Toast.LENGTH_SHORT).show(); return }
+            try {
+                val mp = MediaPlayer().apply {
+                    setDataSource(f.absolutePath)
+                    setOnCompletionListener {
+                        it.release()
+                        if (activePlayer === it) {
+                            activePlayer = null
+                            activeVoicePath = ""
+                            runOnUiThread { try { refresh() } catch (_: Throwable) {} }
+                        }
+                    }
+                    prepare()
+                    start()
+                }
+                activePlayer = mp
+                activeVoicePath = path
+                refresh()
+            } catch (_: Throwable) {
+                Toast.makeText(ctx, "Couldn't play voice message", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        private fun playVideoDialog(path: String) {
+            val f = File(path)
+            if (!f.exists()) { Toast.makeText(ctx, "Video file missing", Toast.LENGTH_SHORT).show(); return }
+            val vv = VideoView(ctx).apply {
+                setVideoURI(Uri.fromFile(f))
+                setOnPreparedListener { it.isLooping = true; start() }
+            }
+            AlertDialog.Builder(ctx)
+                .setView(vv)
+                .setPositiveButton("Close") { d, _ -> try { vv.stopPlayback() } catch (_: Throwable) {}; d.dismiss() }
+                .setOnDismissListener { try { vv.stopPlayback() } catch (_: Throwable) {} }
+                .show()
         }
 
         private fun dayView(ts: Long): View = label(Ui.dayText(ts), 12f, pal.sub, true).apply {
@@ -1053,10 +1352,63 @@ class MainActivity : Activity() {
                 col.addView(quoteBox, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(8)))
             }
 
-            col.addView(label(m.text, 16f, if (m.mine) pal.mineText else pal.themText).apply {
-                maxWidth = max
-                setTextIsSelectable(true)
-            }, lp(WRAP, WRAP))
+            if (m.mediaKind == Messenger.MEDIA_GIF && m.mediaPath.isNotEmpty()) {
+                val f = File(m.mediaPath)
+                if (f.exists()) {
+                    val iv = ImageView(ctx).apply {
+                        adjustViewBounds = true
+                        maxWidth = max - dp(24)
+                        maxHeight = dp(240)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= 28) {
+                            val dr = ImageDecoder.decodeDrawable(ImageDecoder.createSource(f))
+                            iv.setImageDrawable(dr)
+                            if (dr is AnimatedImageDrawable) dr.start()
+                        } else {
+                            iv.setImageBitmap(BitmapFactory.decodeFile(f.absolutePath))
+                        }
+                        col.addView(iv, lp(WRAP, WRAP, 0f, 0, 0, 0, dp(4)))
+                    } catch (_: Throwable) {
+                        col.addView(label(m.text, 16f, if (m.mine) pal.mineText else pal.themText), lp(WRAP, WRAP))
+                    }
+                } else {
+                    col.addView(label(m.text, 16f, if (m.mine) pal.mineText else pal.themText), lp(WRAP, WRAP))
+                }
+            } else if (m.mediaKind == Messenger.MEDIA_VOICE && m.mediaPath.isNotEmpty()) {
+                val playing = activeVoicePath == m.mediaPath && activePlayer?.isPlaying == true
+                val sec = maxOf(1, m.mediaDuration / 1000)
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    val fg = if (m.mine) pal.mineText else pal.themText
+                    addView(label(if (playing) "\u23F8" else "\u25B6", 18f, fg, true), lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
+                    addView(VoiceWavesView(ctx, fg), lp(dp(54), dp(22), 0f, 0, 0, dp(8), 0))
+                    addView(label("0:%02d".format(sec), 13f, fg))
+                    setOnClickListener { togglePlayVoice(m.mediaPath) }
+                }
+                col.addView(row, lp(WRAP, WRAP))
+            } else if (m.mediaKind == Messenger.MEDIA_VIDEO && m.mediaPath.isNotEmpty()) {
+                val fg = if (m.mine) pal.mineText else pal.themText
+                val kb = maxOf(1, m.mediaSize / 1024)
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(8), dp(10), dp(8))
+                    background = Ui.round(if (m.mine) pal.quoteMine else pal.surfaceHigh, dp(8).toFloat())
+                    addView(label("\u25B6", 18f, fg, true), lp(WRAP, WRAP, 0f, 0, 0, dp(8), 0))
+                    addView(label("Video \u00b7 $kb KB", 15f, fg, true))
+                    setOnClickListener { playVideoDialog(m.mediaPath) }
+                }
+                col.addView(row, lp(WRAP, WRAP))
+            } else {
+                col.addView(label(m.text, 16f, if (m.mine) pal.mineText else pal.themText).apply {
+                    maxWidth = max
+                    setTextIsSelectable(true)
+                }, lp(WRAP, WRAP))
+            }
 
             var metaBelow: LinearLayout? = null
             if (!sameNext || m.reactions.isNotEmpty()) {
@@ -1376,11 +1728,24 @@ class MainActivity : Activity() {
                 setBackgroundColor(pal.bg)
                 addView(statusStrip("Nearby", meshDot, statusTv) { pop() }, lp(MATCH, dp(48)))
                 addView(divider())
-                addView(label("IN RANGE", 12f, pal.sub, true).apply { setPadding(dp(16), dp(12), dp(16), 0); letterSpacing = 0.08f }, lp(MATCH, WRAP))
+                val rangeRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), dp(12), dp(16), 0)
+                    addView(label("IN RANGE", 12f, pal.sub, true).apply { letterSpacing = 0.08f }, lp(0, WRAP, 1f))
+                    addView(label("Rescan", 13f, pal.accent, true).apply {
+                        setPadding(dp(8), dp(4), dp(4), dp(4))
+                        setOnClickListener {
+                            MeshRuntime.rescan()
+                            Toast.makeText(ctx, "Scanning for nearby phones\u2026", Toast.LENGTH_SHORT).show()
+                        }
+                    })
+                }
+                addView(rangeRow, lp(MATCH, WRAP))
                 addView(radar, lp(MATCH, dp(190), 0f, dp(16), dp(8), dp(16), dp(8)))
                 addView(emptyHolder, lp(MATCH, WRAP))
                 addView(list, lp(MATCH, 0, 1f))
-            }
+            }.also { MeshRuntime.rescan() }
         }
 
         private fun level(rssi: Int): Int = when {
